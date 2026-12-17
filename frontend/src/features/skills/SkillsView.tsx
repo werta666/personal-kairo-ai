@@ -1,0 +1,474 @@
+import { useState } from 'react'
+import {
+  Play,
+  Plus,
+  CheckCircle2,
+  CircleDashed,
+  Upload,
+  Trash2,
+  PauseCircle,
+  Save,
+  Sparkles,
+} from 'lucide-react'
+import { api, type Skill, type SkillStatusView } from '../../lib/api'
+import { useAppStore } from '../../store/useAppStore'
+
+export function SkillsView() {
+  const { skills, runs, documents, refreshSkills, refreshVault, refreshOutputs, pushToast, openOutput } = useAppStore()
+  const [editing, setEditing] = useState<Skill | null>(null)
+  const [runningID, setRunningID] = useState<string | null>(null)
+
+  const interruptedRuns = runs.filter((r) => r.status === 'interrupted')
+
+  const startNewSkill = () => {
+    const id = `skill-${Date.now().toString(36)}`
+    setEditing({
+      id,
+      name: '新自动化报表 Skill',
+      description: '集齐指定材料后自动整理输出报表',
+      trigger_mode: 'auto_when_full',
+      cycle: 'weekly',
+      enabled: true,
+      slots: [
+        {
+          key: 'source_data',
+          label: '核心数据表 (.xlsx / .csv)',
+          required: true,
+          source: 'file',
+          match: { ext: ['.xlsx', '.csv'], name_contains: ['数据', '明细'] },
+        },
+        {
+          key: 'summary_note',
+          label: '补充说明文档 (.md / .docx)',
+          required: true,
+          source: 'file',
+          match: { ext: ['.md', '.docx', '.txt'], name_contains: ['说明', '周记'] },
+        },
+      ],
+      workflow: {
+        steps: [
+          { id: 'extract', title: '数据提炼', instruction: '解析已收集文件的核心指标与结论', require_approval: false },
+          { id: 'compose', title: '报表撰写', instruction: '按结构化模板输出中文报表', require_approval: false },
+        ],
+      },
+      output: { formats: ['md', 'html', 'docx'], dir: `outputs/${id}` },
+      skill_md: '# 报表规范\n\n请基于收集材料提炼核心洞察与行动项。\n',
+    })
+  }
+
+  const saveSkill = async () => {
+    if (!editing) return
+    try {
+      await api.saveSkill(editing)
+      setEditing(null)
+      await refreshSkills()
+      pushToast({ title: 'Skill 已保存', body: `${editing.name} 已写入 workspace/skills/`, kind: 'success' })
+    } catch (err: any) {
+      pushToast({ title: '保存失败', body: err?.message || '', kind: 'warning' })
+    }
+  }
+
+  const uploadToSlot = async (skillID: string, slotKey: string, file: File) => {
+    try {
+      await api.uploadFile(file, { folder: 'library', skill_id: skillID, slot_key: slotKey })
+      await Promise.all([refreshVault(), refreshSkills(), refreshOutputs()])
+    } catch (err: any) {
+      pushToast({ title: '上传失败', body: err?.message || '', kind: 'warning' })
+    }
+  }
+
+  const runNow = async (sv: SkillStatusView) => {
+    setRunningID(sv.skill.id)
+    try {
+      const run = await api.runSkill(sv.skill.id)
+      await Promise.all([refreshSkills(), refreshOutputs()])
+      if (run.status === 'completed') {
+        pushToast({ title: '工作流执行完成', body: run.summary || sv.skill.name, kind: 'success' })
+      } else if (run.status === 'interrupted') {
+        pushToast({ title: '工作流等待人工确认', body: run.interrupt_info?.info?.reason || '请确认后继续', kind: 'warning' })
+      }
+    } catch (err: any) {
+      pushToast({ title: '执行失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setRunningID(null)
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6 p-7">
+      <div className="flex items-end justify-between">
+        <div>
+          <h1 className="m-0 text-[26px] font-semibold tracking-tight">技能与文件收集器</h1>
+          <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+            声明需要收集的文件槽位，拖满即自动启动 Eino Workflow 输出报表至产出区
+          </p>
+        </div>
+        <button onClick={startNewSkill} className="apple-btn-primary flex items-center gap-1.5 px-3.5 py-2 text-[13px]">
+          <Plus className="h-4 w-4" /> 编排新 Skill
+        </button>
+      </div>
+
+      {/* Interrupted checkpoints waiting for Human-in-the-loop resume */}
+      {interruptedRuns.map((run) => (
+        <div key={run.id} className="apple-card flex items-center justify-between border-amber-500/40 bg-amber-500/5 p-4">
+          <div className="flex items-center gap-3">
+            <PauseCircle className="h-5 w-5 text-amber-500" />
+            <div>
+              <div className="text-[14px] font-semibold">
+                Eino Checkpoint 挂起：{run.interrupt_info?.info?.step_title || run.skill_id}
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {run.interrupt_info?.info?.reason || '等待你的复核确认以继续生成最终报表'}
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={async () => {
+              await api.resumeRun(run.id, 'approved')
+              await Promise.all([refreshSkills(), refreshOutputs()])
+            }}
+            className="apple-btn-primary px-3.5 py-1.5 text-[12px]"
+          >
+            确认继续 Resume
+          </button>
+        </div>
+      ))}
+
+      {/* Shortcuts-style Skill Editor */}
+      {editing && (
+        <div className="apple-card space-y-5 p-6">
+          <div className="flex items-center justify-between">
+            <div className="text-[16px] font-semibold">编排 Skill：{editing.name}</div>
+            <div className="flex gap-2">
+              <button onClick={() => setEditing(null)} className="apple-btn-secondary px-3 py-1.5 text-[12px]">
+                取消
+              </button>
+              <button onClick={saveSkill} className="apple-btn-primary flex items-center gap-1 px-3.5 py-1.5 text-[12px]">
+                <Save className="h-3.5 w-3.5" /> 保存 Skill
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <input
+              value={editing.name}
+              onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+              placeholder="技能名称"
+              className="apple-input px-3 py-2 text-[13px]"
+            />
+            <select
+              value={editing.trigger_mode}
+              onChange={(e) => setEditing({ ...editing, trigger_mode: e.target.value as Skill['trigger_mode'] })}
+              className="apple-input px-3 py-2 text-[13px]"
+            >
+              <option value="auto_when_full">文件集齐自动执行</option>
+              <option value="ask_before_run">集齐后提醒确认</option>
+              <option value="manual">仅手动执行</option>
+            </select>
+            <select
+              value={editing.cycle}
+              onChange={(e) => setEditing({ ...editing, cycle: e.target.value as Skill['cycle'] })}
+              className="apple-input px-3 py-2 text-[13px]"
+            >
+              <option value="weekly">按周批次</option>
+              <option value="monthly">按月批次</option>
+              <option value="ongoing">按日 / 单次</option>
+            </select>
+          </div>
+          <input
+            value={editing.description}
+            onChange={(e) => setEditing({ ...editing, description: e.target.value })}
+            placeholder="简述这个 Skill 的用途"
+            className="apple-input w-full px-3 py-2 text-[13px]"
+          />
+
+          {/* Step 1: Slots */}
+          <div className="space-y-2 rounded-xl bg-[var(--bg-canvas)] p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-semibold">1. 文件收集槽位</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setEditing({
+                    ...editing,
+                    slots: [
+                      ...editing.slots,
+                      {
+                        key: `slot_${editing.slots.length + 1}`,
+                        label: '新增材料槽位',
+                        required: true,
+                        source: 'file',
+                        match: { ext: ['.pdf', '.docx', '.xlsx', '.md'], name_contains: [] },
+                      },
+                    ],
+                  })
+                }
+                className="text-[12px] font-medium text-[var(--accent)]"
+              >
+                + 添加槽位
+              </button>
+            </div>
+            {editing.slots.map((slot, idx) => (
+              <div key={idx} className="grid grid-cols-1 gap-2 rounded-lg bg-[var(--bg-surface)] p-2.5 sm:grid-cols-4">
+                <input
+                  value={slot.label}
+                  onChange={(e) => {
+                    const next = [...editing.slots]
+                    next[idx] = { ...slot, label: e.target.value }
+                    setEditing({ ...editing, slots: next })
+                  }}
+                  placeholder="槽位展示名称"
+                  className="apple-input px-2.5 py-1.5 text-[12px]"
+                />
+                <input
+                  value={(slot.match.ext || []).join(',')}
+                  onChange={(e) => {
+                    const next = [...editing.slots]
+                    next[idx] = {
+                      ...slot,
+                      match: { ...slot.match, ext: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) },
+                    }
+                    setEditing({ ...editing, slots: next })
+                  }}
+                  placeholder="扩展名 .xlsx,.csv"
+                  className="apple-input px-2.5 py-1.5 text-[12px]"
+                />
+                <input
+                  value={(slot.match.name_contains || []).join(',')}
+                  onChange={(e) => {
+                    const next = [...editing.slots]
+                    next[idx] = {
+                      ...slot,
+                      match: { ...slot.match, name_contains: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) },
+                    }
+                    setEditing({ ...editing, slots: next })
+                  }}
+                  placeholder="文件名关键词 销售,周报"
+                  className="apple-input px-2.5 py-1.5 text-[12px]"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-[12px]">
+                    <input
+                      type="checkbox"
+                      checked={slot.required}
+                      onChange={(e) => {
+                        const next = [...editing.slots]
+                        next[idx] = { ...slot, required: e.target.checked }
+                        setEditing({ ...editing, slots: next })
+                      }}
+                    />
+                    必填
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setEditing({ ...editing, slots: editing.slots.filter((_, i) => i !== idx) })}
+                    className="text-[var(--text-secondary)] hover:text-red-500"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Step 2: Workflow steps */}
+          <div className="space-y-2 rounded-xl bg-[var(--bg-canvas)] p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-semibold">2. Eino Workflow 处理步骤</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setEditing({
+                    ...editing,
+                    workflow: {
+                      steps: [
+                        ...editing.workflow.steps,
+                        { id: `step_${editing.workflow.steps.length + 1}`, title: '新步骤', instruction: '处理收集到的材料' },
+                      ],
+                    },
+                  })
+                }
+                className="text-[12px] font-medium text-[var(--accent)]"
+              >
+                + 添加步骤
+              </button>
+            </div>
+            {editing.workflow.steps.map((st, idx) => (
+              <div key={idx} className="grid grid-cols-1 gap-2 rounded-lg bg-[var(--bg-surface)] p-2.5 sm:grid-cols-3">
+                <input
+                  value={st.title}
+                  onChange={(e) => {
+                    const steps = [...editing.workflow.steps]
+                    steps[idx] = { ...st, title: e.target.value }
+                    setEditing({ ...editing, workflow: { steps } })
+                  }}
+                  placeholder="步骤标题"
+                  className="apple-input px-2.5 py-1.5 text-[12px]"
+                />
+                <input
+                  value={st.instruction}
+                  onChange={(e) => {
+                    const steps = [...editing.workflow.steps]
+                    steps[idx] = { ...st, instruction: e.target.value }
+                    setEditing({ ...editing, workflow: { steps } })
+                  }}
+                  placeholder="步骤指令"
+                  className="apple-input px-2.5 py-1.5 text-[12px] sm:col-span-2"
+                />
+              </div>
+            ))}
+          </div>
+
+          {/* Step 3: SKILL.md */}
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">3. SKILL.md 写作规范</label>
+            <textarea
+              rows={4}
+              value={editing.skill_md || ''}
+              onChange={(e) => setEditing({ ...editing, skill_md: e.target.value })}
+              className="apple-input w-full p-3 font-mono text-[12px]"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Active Skills & File Readiness Cards */}
+      <div className="space-y-4">
+        {skills.map((sv) => {
+          const filledMap = sv.active_batch?.filled_slots || {}
+          return (
+            <div key={sv.skill.id} className="apple-card p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2.5">
+                    <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                    <h2 className="m-0 text-[16px] font-semibold">{sv.skill.name}</h2>
+                    <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
+                      收集 {sv.filled_count}/{sv.total_required}
+                    </span>
+                    {sv.is_ready && (
+                      <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                        已集齐
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[12px] text-[var(--text-secondary)]">{sv.skill.description}</p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setEditing(sv.skill)}
+                    className="apple-btn-secondary px-3 py-1.5 text-[12px]"
+                  >
+                    编辑编排
+                  </button>
+                  <button
+                    onClick={() => void runNow(sv)}
+                    disabled={runningID === sv.skill.id}
+                    className="apple-btn-primary flex items-center gap-1.5 px-3.5 py-1.5 text-[12px]"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {runningID === sv.skill.id ? '生成中...' : '立即执行'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Slots checklist */}
+              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+                {sv.skill.slots.map((slot) => {
+                  const docIDs = filledMap[slot.key] || []
+                  const matchedDocs = docIDs
+                    .map((id) => documents.find((d) => d.id === id))
+                    .filter(Boolean)
+                  const done = matchedDocs.length > 0
+                  return (
+                    <div
+                      key={slot.key}
+                      className={`rounded-xl border p-3.5 transition ${
+                        done
+                          ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                          : 'border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[13px] font-medium">
+                          {done ? (
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                          ) : (
+                            <CircleDashed className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                          )}
+                          <span>{slot.label}</span>
+                        </div>
+                        {slot.required && (
+                          <span className="text-[10px] text-[var(--text-secondary)]">必填</span>
+                        )}
+                      </div>
+
+                      <div className="mt-2 space-y-1">
+                        {matchedDocs.map((d) => (
+                          <div key={d!.id} className="truncate rounded bg-[var(--bg-surface)] px-2 py-1 text-[11px]">
+                            {d!.title}
+                          </div>
+                        ))}
+                        {!done && (
+                          <div className="text-[11px] text-[var(--text-secondary)]">
+                            {slot.source === 'memory'
+                              ? `自动匹配记忆库 #${slot.match.tag || '笔记'}`
+                              : `匹配规则：${(slot.match.ext || []).join('/')} ${(slot.match.name_contains || []).join(' ')}`}
+                          </div>
+                        )}
+                      </div>
+
+                      {slot.source !== 'memory' && (
+                        <label className="mt-2.5 inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline">
+                          <Upload className="h-3 w-3" /> 上传填入此槽位
+                          <input
+                            type="file"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0]
+                              if (f) void uploadToSlot(sv.skill.id, slot.key, f)
+                              e.target.value = ''
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Recent workflow runs */}
+      {runs.length > 0 && (
+        <div className="apple-card p-5">
+          <h3 className="m-0 mb-3 text-[14px] font-semibold">近期 Eino Workflow 执行记录</h3>
+          <div className="space-y-2">
+            {runs.slice(0, 6).map((r) => (
+              <div key={r.id} className="flex items-center justify-between rounded-xl bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[12px]">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      r.status === 'completed' ? 'bg-emerald-500' : r.status === 'failed' ? 'bg-red-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  <span className="font-medium">{r.skill_id}</span>
+                  <span className="text-[var(--text-secondary)]">{r.summary || r.error_message || r.status}</span>
+                </div>
+                <span className="tabular-nums text-[var(--text-secondary)]">
+                  {new Date(r.started_at).toLocaleString('zh-CN')}
+                </span>
+              </div>
+            ))}
+          </div>
+          <button onClick={() => openOutput('')} className="mt-3 text-[12px] font-medium text-[var(--accent)]">
+            前往产出区查看全部生成报表 →
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}

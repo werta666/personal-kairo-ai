@@ -1,0 +1,80 @@
+import { useEffect } from 'react'
+import { TitleBar } from './components/TitleBar'
+import { Sidebar } from './components/Sidebar'
+import { CommandPalette } from './components/CommandPalette'
+import { DropZonePill } from './components/DropZonePill'
+import { ToastBanner } from './components/ToastBanner'
+import { SettingsModal } from './components/SettingsModal'
+import { WorkspacePickerModal } from './components/WorkspacePickerModal'
+import { ChatHomeView } from './features/chat/ChatHomeView'
+import { CalendarView } from './features/calendar/CalendarView'
+import { VaultView } from './features/vault/VaultView'
+import { SkillsView } from './features/skills/SkillsView'
+import { OutputsView } from './features/outputs/OutputsView'
+import { HarnessStudioView } from './features/harness/HarnessStudioView'
+import { SchemaRenderer } from './features/harness/SchemaRenderer'
+import { useAppStore } from './store/useAppStore'
+
+export function App() {
+  const { activeNav, sidebarCollapsed, plugins, backendReady, backendError, bootstrap, connectSSE } = useAppStore()
+
+  useEffect(() => {
+    let closeSSE: (() => void) | undefined
+    let cancelled = false
+    void bootstrap().then(() => {
+      if (cancelled) return
+      void connectSSE().then((fn) => {
+        if (cancelled) fn()
+        else closeSSE = fn
+      })
+    })
+    return () => {
+      cancelled = true
+      closeSSE?.()
+    }
+  }, [bootstrap, connectSSE])
+
+  const activePlugin =
+    activeNav.startsWith('plugin:')
+      ? plugins.find((p) => p.id === activeNav.slice('plugin:'.length))
+      : undefined
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-chrome)] text-[var(--text-primary)]">
+      <TitleBar />
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <Sidebar />
+        <main className={`${sidebarCollapsed ? 'mx-2' : 'mr-2'} mb-2 flex-1 overflow-y-auto rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]`}>
+          {!backendReady && backendError ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+              <div className="text-[16px] font-semibold">内置数据引擎启动失败</div>
+              <div className="max-w-md text-[12.5px] text-[var(--text-secondary)]">{backendError}</div>
+              <button onClick={() => void bootstrap()} className="apple-btn-primary px-4 py-2 text-[13px]">
+                重试启动
+              </button>
+            </div>
+          ) : (
+            <>
+              {activeNav === 'chat' && <ChatHomeView />}
+              {activeNav === 'calendar' && <CalendarView />}
+              {activeNav === 'vault' && <VaultView />}
+              {activeNav === 'skills' && <SkillsView />}
+              {activeNav === 'outputs' && <OutputsView />}
+              {activeNav === 'harness-studio' && <HarnessStudioView />}
+              {activePlugin && <SchemaRenderer plugin={activePlugin} />}
+            </>
+          )}
+        </main>
+      </div>
+
+      <DropZonePill />
+      <ToastBanner />
+      <CommandPalette />
+      <SettingsModal />
+      <WorkspacePickerModal />
+    </div>
+  )
+}
+
+export default App

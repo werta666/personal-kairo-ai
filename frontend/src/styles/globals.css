@@ -1,0 +1,203 @@
+@import "tailwindcss";
+
+:root {
+  --bg-chrome: #f0f0f3;
+  --bg-canvas: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-composer: #f6f6f8;
+  --bg-sidebar: #f0f0f3;
+  --bg-subtle: #e7e7ec;
+  --text-primary: #1d1d1f;
+  --text-secondary: #6e6e73;
+  --border-hairline: rgba(0, 0, 0, 0.08);
+  --accent: #0071e3;
+  --accent-soft: rgba(0, 113, 227, 0.11);
+  --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.04);
+  --shadow-float: 0 18px 48px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05);
+}
+
+html.dark {
+  --bg-chrome: #141416;
+  --bg-canvas: #1a1a1d;
+  --bg-surface: #202024;
+  --bg-composer: #252529;
+  --bg-sidebar: #141416;
+  --bg-subtle: #2b2b30;
+  --text-primary: #f2f2f7;
+  --text-secondary: #8e8e93;
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --accent: #4c8dff;
+  --accent-soft: rgba(76, 141, 255, 0.16);
+  --shadow-card: 0 4px 18px rgba(0, 0, 0, 0.25);
+  --shadow-float: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-chrome);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv02", "cv03", "cv04";
+  overflow: hidden;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.apple-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
+}
+
+.apple-composer {
+  background: var(--bg-composer);
+  border: 1px solid var(--border-hairline);
+  border-radius: 18px;
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.apple-composer:focus-within {
+  border-color: rgba(76, 141, 255, 0.45);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.apple-input {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  border-radius: 10px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.apple-input:focus {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.apple-btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border-radius: 10px;
+  font-weight: 500;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.apple-btn-primary:hover {
+  opacity: 0.92;
+}
+
+.apple-btn-primary:active {
+  transform: scale(0.985);
+}
+
+.apple-btn-secondary {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  font-weight: 500;
+  transition: background 0.15s ease;
+}
+
+.apple-btn-secondary:hover {
+  background: var(--border-hairline);
+}
+
+.markdown-body h1 {
+  font-size: 1.45rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0.4rem 0 0.8rem;
+}
+.markdown-body h2 {
+  font-size: 1.12rem;
+  font-weight: 600;
+  margin: 1.2rem 0 0.5rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.markdown-body h3 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 0.95rem 0 0.4rem;
+}
+.markdown-body p {
+  margin: 0.5rem 0;
+  line-height: 1.68;
+}
+.markdown-body ul,
+.markdown-body ol {
+  padding-left: 1.35rem;
+  margin: 0.45rem 0;
+}
+.markdown-body li {
+  margin: 0.25rem 0;
+  line-height: 1.6;
+}
+.markdown-body code {
+  background: var(--bg-subtle);
+  padding: 0.12rem 0.38rem;
+  border-radius: 6px;
+  font-size: 0.86em;
+}
+.markdown-body pre {
+  background: var(--bg-subtle);
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  overflow-x: auto;
+  border: 1px solid var(--border-hairline);
+}
+.markdown-body pre code {
+  background: transparent;
+  padding: 0;
+}
+.markdown-body blockquote {
+  margin: 0.75rem 0;
+  padding: 0.55rem 0.9rem;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 0 8px 8px 0;
+}
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.9rem;
+}
+.markdown-body th,
+.markdown-body td {
+  text-align: left;
+  padding: 0.55rem 0.7rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.markdown-body .wikilink {
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 1px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(142, 142, 147, 0.28);
+  border-radius: 999px;
+}

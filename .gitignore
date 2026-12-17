@@ -1,0 +1,24 @@
+# Build outputs & binaries
+/build/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+
+# Local runtime PostgreSQL & generated outputs
+workspace/.kairo/
+workspace/outputs/
+workspace/inbox/*
+!workspace/inbox/.gitkeep
+
+# IDE & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+.env

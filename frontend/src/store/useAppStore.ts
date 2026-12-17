@@ -1,0 +1,392 @@
+import { create } from 'zustand'
+import {
+  api,
+  getApiBase,
+  type AppSettings,
+  type CalendarEvent,
+  type ChatSession,
+  type DocumentItem,
+  type HarnessPlugin,
+  type LLMProvider,
+  type OutputRecord,
+  type SkillStatusView,
+  type WorkflowRun,
+  type WorkspaceProfile,
+} from '../lib/api'
+
+export type NavTarget = 'chat' | 'calendar' | 'vault' | 'skills' | 'outputs' | 'harness-studio' | `plugin:${string}`
+
+export interface ToastItem {
+  id: string
+  title: string
+  body: string
+  kind?: 'info' | 'success' | 'warning'
+  eventId?: string
+  pluginId?: string
+  outputId?: string
+}
+
+interface AppState {
+  activeNav: NavTarget
+  sidebarCollapsed: boolean
+  inspectorOpen: boolean
+  workspaceModalOpen: boolean
+  selectedMemoryPath: string | null
+  selectedOutputId: string | null
+  spotlightOpen: boolean
+  settingsOpen: boolean
+  theme: 'light' | 'dark' | 'system'
+  backendReady: boolean
+  backendError: string | null
+
+  settings: AppSettings | null
+  providers: LLMProvider[]
+  activeProviderID: string
+  activeModelID: string
+  activeEffort: string
+  workspaces: WorkspaceProfile[]
+  activeWorkspaceID: string
+  customGroups: string[]
+  documents: DocumentItem[]
+  events: CalendarEvent[]
+  skills: SkillStatusView[]
+  runs: WorkflowRun[]
+  outputs: OutputRecord[]
+  plugins: HarnessPlugin[]
+  chatSessions: ChatSession[]
+  activeSessionID: string | null
+  unreadSessionIDs: string[]
+  toasts: ToastItem[]
+  chatDraftPrompt: string | null
+
+  setActiveNav: (nav: NavTarget) => void
+  setSidebarCollapsed: (collapsed: boolean) => void
+  setInspectorOpen: (open: boolean) => void
+  setWorkspaceModalOpen: (open: boolean) => void
+  setActiveWorkspaceID: (id: string) => void
+  addCustomGroup: (name: string) => void
+  openMemoryNote: (relPath: string) => void
+  openOutput: (id: string) => void
+  setSpotlightOpen: (open: boolean) => void
+  setSettingsOpen: (open: boolean) => void
+  setTheme: (theme: 'light' | 'dark' | 'system') => void
+  setActiveSessionID: (id: string | null) => void
+  selectActiveModel: (providerID: string, modelID: string, effort?: string) => Promise<void>
+  newChatSession: (groupName?: string) => Promise<string | null>
+  forkChatSession: (id: string) => Promise<void>
+  markSessionUnread: (id: string, unread: boolean) => void
+  updateSessionMeta: (id: string, patch: { title?: string; group_name?: string; workspace_id?: string; pinned?: boolean }) => Promise<void>
+  deleteChatSession: (id: string) => Promise<void>
+  askAI: (prompt: string) => void
+  clearChatDraftPrompt: () => void
+  pushToast: (t: Omit<ToastItem, 'id'>) => void
+  dismissToast: (id: string) => void
+
+  bootstrap: () => Promise<void>
+  refreshProviders: () => Promise<void>
+  refreshWorkspaces: () => Promise<void>
+  refreshVault: () => Promise<void>
+  refreshCalendar: () => Promise<void>
+  refreshSkills: () => Promise<void>
+  refreshOutputs: () => Promise<void>
+  refreshHarness: () => Promise<void>
+  refreshChatSessions: () => Promise<void>
+  connectSSE: () => Promise<() => void>
+}
+
+export const useAppStore = create<AppState>((set, get) => ({
+  activeNav: 'chat',
+  sidebarCollapsed: false,
+  inspectorOpen: false,
+  workspaceModalOpen: false,
+  selectedMemoryPath: null,
+  selectedOutputId: null,
+  spotlightOpen: false,
+  settingsOpen: false,
+  theme: 'dark',
+  backendReady: false,
+  backendError: null,
+
+  settings: null,
+  providers: [],
+  activeProviderID: 'custom-gateway',
+  activeModelID: 'deepseek-v4-flash',
+  activeEffort: 'medium',
+  workspaces: [],
+  activeWorkspaceID: 'default',
+  customGroups: ['默认分组', '项目分析', '日常整理'],
+  documents: [],
+  events: [],
+  skills: [],
+  runs: [],
+  outputs: [],
+  plugins: [],
+  chatSessions: [],
+  activeSessionID: null,
+  unreadSessionIDs: [],
+  toasts: [],
+  chatDraftPrompt: null,
+
+  setActiveNav: (nav) => set({ activeNav: nav }),
+  setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
+  setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
+  setWorkspaceModalOpen: (workspaceModalOpen) => set({ workspaceModalOpen }),
+  setActiveWorkspaceID: (activeWorkspaceID) => set({ activeWorkspaceID }),
+  addCustomGroup: (name) => {
+    const clean = name.trim()
+    if (!clean) return
+    set((s) => ({
+      customGroups: s.customGroups.includes(clean) ? s.customGroups : [...s.customGroups, clean],
+    }))
+  },
+  openMemoryNote: (relPath) => set({ activeNav: 'vault', selectedMemoryPath: relPath }),
+  openOutput: (id) => set({ activeNav: 'outputs', selectedOutputId: id }),
+  setSpotlightOpen: (spotlightOpen) => set({ spotlightOpen }),
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setTheme: (theme) => {
+    set({ theme })
+    applyTheme(theme)
+  },
+  setActiveSessionID: (id) => {
+    const sess = get().chatSessions.find((c) => c.id === id)
+    set((s) => ({
+      activeSessionID: id,
+      activeNav: 'chat',
+      unreadSessionIDs: id ? s.unreadSessionIDs.filter((u) => u !== id) : s.unreadSessionIDs,
+      ...(sess?.workspace_id ? { activeWorkspaceID: sess.workspace_id } : {}),
+    }))
+  },
+  forkChatSession: async (id) => {
+    try {
+      const forked = await api.forkChatSession(id)
+      set((s) => ({
+        chatSessions: [forked, ...s.chatSessions],
+        activeSessionID: forked.id,
+        activeNav: 'chat',
+      }))
+    } catch {
+      // ignore
+    }
+  },
+  markSessionUnread: (id, unread) => {
+    set((s) => ({
+      unreadSessionIDs: unread
+        ? Array.from(new Set([...s.unreadSessionIDs, id]))
+        : s.unreadSessionIDs.filter((u) => u !== id),
+    }))
+  },
+  selectActiveModel: async (providerID, modelID, effort) => {
+    const prev = get().settings
+    const nextEffort = effort ?? get().activeEffort ?? 'medium'
+    set({ activeProviderID: providerID, activeModelID: modelID, activeEffort: nextEffort })
+    if (prev) {
+      const updated: AppSettings = {
+        ...prev,
+        active_provider_id: providerID,
+        active_model_id: modelID,
+        reasoning_effort: nextEffort,
+      }
+      set({ settings: updated })
+      await api.saveSettings(updated).catch(() => {})
+    }
+  },
+  newChatSession: async (groupName = '默认分组') => {
+    try {
+      const wsID = get().activeWorkspaceID || 'default'
+      const created = await api.createChatSession('新会话', groupName, wsID)
+      set((s) => ({
+        chatSessions: [created, ...s.chatSessions],
+        activeSessionID: created.id,
+        activeNav: 'chat',
+      }))
+      return created.id
+    } catch {
+      return null
+    }
+  },
+  updateSessionMeta: async (id, patch) => {
+    try {
+      const updated = await api.updateChatSession(id, patch)
+      set((s) => ({
+        chatSessions: s.chatSessions.map((c) => (c.id === id ? updated : c)),
+      }))
+    } catch {
+      // ignore
+    }
+  },
+  deleteChatSession: async (id) => {
+    await api.deleteChatSession(id).catch(() => {})
+    set((s) => {
+      const next = s.chatSessions.filter((c) => c.id !== id)
+      return {
+        chatSessions: next,
+        activeSessionID: s.activeSessionID === id ? (next[0]?.id ?? null) : s.activeSessionID,
+      }
+    })
+  },
+  askAI: (prompt) => set({ activeNav: 'chat', chatDraftPrompt: prompt }),
+  clearChatDraftPrompt: () => set({ chatDraftPrompt: null }),
+  pushToast: (t) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    set((s) => ({ toasts: [{ ...t, id }, ...s.toasts].slice(0, 4) }))
+    setTimeout(() => {
+      get().dismissToast(id)
+    }, 9000)
+  },
+  dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  bootstrap: async () => {
+    applyTheme(get().theme)
+    try {
+      await getApiBase()
+      const [settings, providers, workspaces, documents, events, skills, runs, outputs, plugins, chatSessions] = await Promise.all([
+        api.getSettings().catch(() => null),
+        api.listProviders().catch(() => []),
+        api.listWorkspaces().catch(() => []),
+        api.listDocuments().catch(() => []),
+        api.listCalendar().catch(() => []),
+        api.listSkills().catch(() => []),
+        api.listRuns().catch(() => []),
+        api.listOutputs().catch(() => []),
+        api.listHarness().catch(() => []),
+        api.listChatSessions().catch(() => []),
+      ])
+      const theme = (settings?.theme as 'light' | 'dark' | 'system') || 'dark'
+      applyTheme(theme)
+      set({
+        backendReady: true,
+        backendError: null,
+        settings,
+        providers,
+        activeProviderID: settings?.active_provider_id || providers[0]?.id || 'custom-gateway',
+        activeModelID: settings?.active_model_id || providers[0]?.models?.[0]?.id || 'deepseek-v4-flash',
+        activeEffort: settings?.reasoning_effort || 'medium',
+        workspaces,
+        documents,
+        events,
+        skills,
+        runs,
+        outputs,
+        plugins,
+        chatSessions,
+        activeSessionID: get().activeSessionID ?? chatSessions[0]?.id ?? null,
+        theme,
+      })
+    } catch (err: any) {
+      set({ backendReady: false, backendError: err?.message || '服务启动失败' })
+    }
+  },
+
+  refreshProviders: async () => {
+    const providers = await api.listProviders().catch(() => get().providers)
+    set({ providers })
+  },
+  refreshWorkspaces: async () => {
+    const workspaces = await api.listWorkspaces().catch(() => get().workspaces)
+    set({ workspaces })
+  },
+  refreshVault: async () => {
+    const documents = await api.listDocuments().catch(() => get().documents)
+    set({ documents })
+  },
+  refreshCalendar: async () => {
+    const events = await api.listCalendar().catch(() => get().events)
+    set({ events })
+  },
+  refreshSkills: async () => {
+    const [skills, runs] = await Promise.all([
+      api.listSkills().catch(() => get().skills),
+      api.listRuns().catch(() => get().runs),
+    ])
+    set({ skills, runs })
+  },
+  refreshOutputs: async () => {
+    const outputs = await api.listOutputs().catch(() => get().outputs)
+    set({ outputs })
+  },
+  refreshHarness: async () => {
+    const plugins = await api.listHarness().catch(() => get().plugins)
+    set({ plugins })
+  },
+  refreshChatSessions: async () => {
+    const chatSessions = await api.listChatSessions().catch(() => get().chatSessions)
+    set({ chatSessions })
+  },
+
+  connectSSE: async () => {
+    const base = await getApiBase()
+    const es = new EventSource(`${base}/api/v1/events`)
+
+    es.addEventListener('vault.updated', () => {
+      void get().refreshVault()
+    })
+    es.addEventListener('skill.slot_updated', (e) => {
+      const data = safeParse(e.data)
+      void get().refreshSkills()
+      if (data?.skill_name) {
+        get().pushToast({
+          title: `已匹配「${data.skill_name}」`,
+          body: `${data.doc_title}（收集进度 ${data.filled_count}/${data.total_req}）`,
+          kind: data.is_ready ? 'success' : 'info',
+        })
+      }
+    })
+    es.addEventListener('skill.run_finished', () => {
+      void get().refreshSkills()
+      void get().refreshOutputs()
+    })
+    es.addEventListener('output.created', (e) => {
+      const out = safeParse(e.data) as OutputRecord | null
+      void get().refreshOutputs()
+      if (out?.title) {
+        get().pushToast({
+          title: '报表已生成至产出区',
+          body: out.title,
+          kind: 'success',
+          outputId: out.id,
+        })
+      }
+    })
+    es.addEventListener('calendar.reminder', (e) => {
+      const ev = safeParse(e.data)
+      void get().refreshCalendar()
+      get().pushToast({
+        title: ev?.title || '工作提醒',
+        body: ev?.message || ev?.notes || '到点处理任务了',
+        kind: 'warning',
+        eventId: ev?.id,
+      })
+    })
+    es.addEventListener('harness.staging_proposed', (e) => {
+      const p = safeParse(e.data) as HarnessPlugin | null
+      void get().refreshHarness()
+      get().pushToast({
+        title: 'AI 提交了新功能模块草案',
+        body: p ? `「${p.name}」等待你审批启用` : '前往模块扩展查看',
+        kind: 'info',
+        pluginId: p?.id,
+      })
+    })
+    es.addEventListener('harness.updated', () => {
+      void get().refreshHarness()
+    })
+
+    return () => es.close()
+  },
+}))
+
+function safeParse(raw: string): any {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function applyTheme(theme: 'light' | 'dark' | 'system') {
+  const root = document.documentElement
+  const dark =
+    theme === 'dark' ||
+    (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+  root.classList.toggle('dark', dark)
+}

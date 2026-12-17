@@ -1,0 +1,288 @@
+package eino
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/cloudwego/eino/adk/filesystem"
+)
+
+// WorkspaceFS implements Eino adk/filesystem.Backend strictly sandboxed inside workspaceDir
+// plus optional user-configured readRoots and outputRoot.
+type WorkspaceFS struct {
+	root       string
+	readRoots  []string
+	outputRoot string
+}
+
+func NewWorkspaceFS(workspaceDir string) *WorkspaceFS {
+	return NewScopedWorkspaceFS(workspaceDir, nil, "")
+}
+
+func NewScopedWorkspaceFS(workspaceDir string, readDirs []string, outputDir string) *WorkspaceFS {
+	absRoot, err := filepath.Abs(workspaceDir)
+	if err != nil {
+		absRoot = filepath.Clean(workspaceDir)
+	}
+	var reads []string
+	for _, d := range readDirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		if a, err := filepath.Abs(d); err == nil {
+			reads = append(reads, a)
+		}
+	}
+	var outAbs string
+	if strings.TrimSpace(outputDir) != "" {
+		if a, err := filepath.Abs(outputDir); err == nil {
+			outAbs = a
+		}
+	}
+	return &WorkspaceFS{
+		root:       absRoot,
+		readRoots:  reads,
+		outputRoot: outAbs,
+	}
+}
+
+func isWithin(base, target string) bool {
+	if base == "" {
+		return false
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+}
+
+func (w *WorkspaceFS) resolveRead(rel string) (string, error) {
+	clean := strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	if clean == "" || clean == "." {
+		return w.root, nil
+	}
+	if filepath.IsAbs(rel) {
+		abs := filepath.Clean(rel)
+		if isWithin(w.root, abs) || isWithin(w.outputRoot, abs) {
+			return abs, nil
+		}
+		for _, r := range w.readRoots {
+			if isWithin(r, abs) {
+				return abs, nil
+			}
+		}
+		return "", fmt.Errorf("path outside workspace read roots: %s", rel)
+	}
+	joined := filepath.Clean(filepath.Join(w.root, filepath.FromSlash(strings.TrimPrefix(clean, "/"))))
+	if !isWithin(w.root, joined) {
+		return "", fmt.Errorf("path escapes workspace: %s", rel)
+	}
+	return joined, nil
+}
+
+func (w *WorkspaceFS) resolveWrite(rel string) (string, error) {
+	clean := strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	if clean == "" || clean == "." {
+		return "", fmt.Errorf("file path required")
+	}
+	if filepath.IsAbs(rel) {
+		abs := filepath.Clean(rel)
+		if isWithin(w.root, abs) || isWithin(w.outputRoot, abs) {
+			return abs, nil
+		}
+		return "", fmt.Errorf("write path outside workspace/output root: %s", rel)
+	}
+	joined := filepath.Clean(filepath.Join(w.root, filepath.FromSlash(strings.TrimPrefix(clean, "/"))))
+	if !isWithin(w.root, joined) {
+		return "", fmt.Errorf("write path escapes workspace: %s", rel)
+	}
+	return joined, nil
+}
+
+func (w *WorkspaceFS) LsInfo(_ context.Context, req *filesystem.LsInfoRequest) ([]filesystem.FileInfo, error) {
+	dir, err := w.resolveRead(req.Path)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]filesystem.FileInfo, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, filesystem.FileInfo{
+			Path:       e.Name(),
+			IsDir:      e.IsDir(),
+			Size:       info.Size(),
+			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+func (w *WorkspaceFS) Read(_ context.Context, req *filesystem.ReadRequest) (*filesystem.FileContent, error) {
+	p, err := w.resolveRead(req.FilePath)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	start := 0
+	if req.Offset > 1 {
+		start = req.Offset - 1
+	}
+	if start > len(lines) {
+		start = len(lines)
+	}
+	end := len(lines)
+	if req.Limit > 0 && start+req.Limit < end {
+		end = start + req.Limit
+	}
+	return &filesystem.FileContent{
+		Content: strings.Join(lines[start:end], "\n"),
+	}, nil
+}
+
+func (w *WorkspaceFS) GrepRaw(_ context.Context, req *filesystem.GrepRequest) ([]filesystem.GrepMatch, error) {
+	base, err := w.resolveRead(req.Path)
+	if err != nil {
+		return nil, err
+	}
+	pat := req.Pattern
+	if req.CaseInsensitive {
+		pat = "(?i)" + pat
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	var matches []filesystem.GrepMatch
+	_ = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			if err == nil && d.IsDir() && strings.HasPrefix(d.Name(), ".") && p != base {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(base, p)
+		rel = filepath.ToSlash(rel)
+		for i, line := range strings.Split(string(b), "\n") {
+			if re.MatchString(line) {
+				matches = append(matches, filesystem.GrepMatch{
+					Content: strings.TrimSpace(line),
+					Path:    rel,
+					Line:    i + 1,
+				})
+				if len(matches) >= 80 {
+					return filepath.SkipAll
+				}
+			}
+		}
+		return nil
+	})
+	return matches, nil
+}
+
+// GlobInfo returns matches relative to req.Path (required by Eino skill.NewBackendFromFilesystem).
+func (w *WorkspaceFS) GlobInfo(_ context.Context, req *filesystem.GlobInfoRequest) ([]filesystem.FileInfo, error) {
+	base, err := w.resolveRead(req.Path)
+	if err != nil {
+		return nil, err
+	}
+	var out []filesystem.FileInfo
+	_ = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == base {
+			return nil
+		}
+		if d.IsDir() && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		rel, _ := filepath.Rel(base, p)
+		rel = filepath.ToSlash(rel)
+
+		matched := false
+		if req.Pattern == "" || req.Pattern == "*" || req.Pattern == "**/*" {
+			matched = true
+		} else {
+			if m, _ := filepath.Match(req.Pattern, rel); m {
+				matched = true
+			} else if !strings.Contains(req.Pattern, "/") {
+				if m2, _ := filepath.Match(req.Pattern, filepath.Base(p)); m2 {
+					matched = true
+				}
+			}
+		}
+		if matched {
+			info, _ := d.Info()
+			var sz int64
+			var mt string
+			if info != nil {
+				sz = info.Size()
+				mt = info.ModTime().UTC().Format(time.RFC3339)
+			}
+			out = append(out, filesystem.FileInfo{
+				Path:       rel,
+				IsDir:      d.IsDir(),
+				Size:       sz,
+				ModifiedAt: mt,
+			})
+		}
+		return nil
+	})
+	return out, nil
+}
+
+func (w *WorkspaceFS) Write(_ context.Context, req *filesystem.WriteRequest) error {
+	p, err := w.resolveWrite(req.FilePath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(req.Content), 0o644)
+}
+
+func (w *WorkspaceFS) Edit(_ context.Context, req *filesystem.EditRequest) error {
+	p, err := w.resolveWrite(req.FilePath)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	content := string(b)
+	if req.OldString == "" || !strings.Contains(content, req.OldString) {
+		return fmt.Errorf("old_string not found in %s", req.FilePath)
+	}
+	var updated string
+	if req.ReplaceAll {
+		updated = strings.ReplaceAll(content, req.OldString, req.NewString)
+	} else {
+		updated = strings.Replace(content, req.OldString, req.NewString, 1)
+	}
+	return os.WriteFile(p, []byte(updated), 0o644)
+}

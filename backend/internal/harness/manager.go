@@ -1,0 +1,303 @@
+package harness
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/components/tool/utils"
+	"github.com/google/uuid"
+
+	"kairo/backend/internal/store"
+)
+
+type EventEmitter func(eventType string, payload any)
+
+// Manager implements a DeepSeek-Harness-inspired hot-loadable modular plugin bus with staging approval.
+type Manager struct {
+	workspaceDir string
+	store        *store.Store
+	emit         EventEmitter
+
+	mu      sync.RWMutex
+	plugins map[string]PluginSpec
+}
+
+func NewManager(workspaceDir string, st *store.Store, emit EventEmitter) *Manager {
+	return &Manager{
+		workspaceDir: workspaceDir,
+		store:        st,
+		emit:         emit,
+		plugins:      make(map[string]PluginSpec),
+	}
+}
+
+func (m *Manager) SyncFromDisk(ctx context.Context) error {
+	for _, sub := range []string{"plugins", "staging"} {
+		dir := filepath.Join(m.workspaceDir, "harness", sub)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		status := "active"
+		if sub == "staging" {
+			status = "staging"
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name(), "plugin.json"))
+			if err != nil {
+				continue
+			}
+			var spec PluginSpec
+			if err := json.Unmarshal(raw, &spec); err != nil {
+				continue
+			}
+			if err := ValidateSpec(&spec); err != nil {
+				continue
+			}
+			existing, _ := m.store.GetHarnessPlugin(ctx, spec.ID)
+			finalStatus := status
+			if existing != nil && existing.Status == "disabled" && sub == "plugins" {
+				finalStatus = "disabled"
+			}
+			uiRaw, _ := json.Marshal(spec.UISchema)
+			rec := &store.HarnessPlugin{
+				ID:           spec.ID,
+				Name:         spec.Name,
+				Description:  spec.Description,
+				Icon:         spec.Icon,
+				Version:      spec.Version,
+				Status:       finalStatus,
+				SidebarEntry: spec.SidebarEntry,
+				Manifest:     spec.MarshalManifest(),
+				UISchema:     uiRaw,
+			}
+			if err := m.store.UpsertHarnessPlugin(ctx, rec); err == nil && finalStatus == "active" {
+				m.mu.Lock()
+				m.plugins[spec.ID] = spec
+				m.mu.Unlock()
+			}
+		}
+	}
+	return nil
+}
+
+// ProposeFromJSON validates a plugin draft, writes it to harness/staging/<id>/plugin.json, and awaits user approval.
+func (m *Manager) ProposeFromJSON(ctx context.Context, raw json.RawMessage) (*store.HarnessPlugin, error) {
+	var spec PluginSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return nil, fmt.Errorf("parse plugin json: %w", err)
+	}
+	if err := ValidateSpec(&spec); err != nil {
+		return nil, err
+	}
+
+	stagingDir := filepath.Join(m.workspaceDir, "harness", "staging", spec.ID)
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return nil, err
+	}
+	pretty, _ := json.MarshalIndent(spec, "", "  ")
+	if err := os.WriteFile(filepath.Join(stagingDir, "plugin.json"), pretty, 0o644); err != nil {
+		return nil, err
+	}
+
+	uiRaw, _ := json.Marshal(spec.UISchema)
+	rec := &store.HarnessPlugin{
+		ID:           spec.ID,
+		Name:         spec.Name,
+		Description:  spec.Description,
+		Icon:         spec.Icon,
+		Version:      spec.Version,
+		Status:       "staging",
+		SidebarEntry: spec.SidebarEntry,
+		Manifest:     spec.MarshalManifest(),
+		UISchema:     uiRaw,
+	}
+	if err := m.store.UpsertHarnessPlugin(ctx, rec); err != nil {
+		return nil, err
+	}
+	if m.emit != nil {
+		m.emit("harness.staging_proposed", rec)
+	}
+	return rec, nil
+}
+
+// Approve promotes a staging plugin to active, hot-registering its UI & tools with zero restart.
+func (m *Manager) Approve(ctx context.Context, id string) (*store.HarnessPlugin, error) {
+	stagingDir := filepath.Join(m.workspaceDir, "harness", "staging", id)
+	activeDir := filepath.Join(m.workspaceDir, "harness", "plugins", id)
+
+	raw, err := os.ReadFile(filepath.Join(stagingDir, "plugin.json"))
+	if err != nil {
+		raw, err = os.ReadFile(filepath.Join(activeDir, "plugin.json"))
+		if err != nil {
+			return nil, fmt.Errorf("plugin %q not found in staging or plugins", id)
+		}
+	} else {
+		_ = os.RemoveAll(activeDir)
+		if err := os.MkdirAll(filepath.Dir(activeDir), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(stagingDir, activeDir); err != nil {
+			return nil, err
+		}
+	}
+
+	var spec PluginSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return nil, err
+	}
+	if err := ValidateSpec(&spec); err != nil {
+		return nil, err
+	}
+
+	if err := m.store.UpdateHarnessPluginStatus(ctx, id, "active"); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.plugins[id] = spec
+	m.mu.Unlock()
+
+	p, err := m.store.GetHarnessPlugin(ctx, id)
+	if m.emit != nil {
+		m.emit("harness.updated", p)
+	}
+	return p, err
+}
+
+func (m *Manager) Toggle(ctx context.Context, id string, enabled bool) (*store.HarnessPlugin, error) {
+	status := "disabled"
+	if enabled {
+		status = "active"
+	}
+	if err := m.store.UpdateHarnessPluginStatus(ctx, id, status); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	if !enabled {
+		delete(m.plugins, id)
+	} else {
+		if raw, err := os.ReadFile(filepath.Join(m.workspaceDir, "harness", "plugins", id, "plugin.json")); err == nil {
+			var spec PluginSpec
+			if json.Unmarshal(raw, &spec) == nil {
+				m.plugins[id] = spec
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	p, err := m.store.GetHarnessPlugin(ctx, id)
+	if m.emit != nil {
+		m.emit("harness.updated", p)
+	}
+	return p, err
+}
+
+func (m *Manager) Delete(ctx context.Context, id string) error {
+	m.mu.Lock()
+	delete(m.plugins, id)
+	m.mu.Unlock()
+	_ = os.RemoveAll(filepath.Join(m.workspaceDir, "harness", "plugins", id))
+	_ = os.RemoveAll(filepath.Join(m.workspaceDir, "harness", "staging", id))
+	err := m.store.DeleteHarnessPlugin(ctx, id)
+	if m.emit != nil {
+		m.emit("harness.updated", map[string]string{"deleted": id})
+	}
+	return err
+}
+
+func (m *Manager) InvokeAction(ctx context.Context, pluginID, actionName string, payload json.RawMessage) (any, error) {
+	m.mu.RLock()
+	spec, ok := m.plugins[pluginID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("active plugin %q not found", pluginID)
+	}
+	var action *PluginAction
+	for i := range spec.Actions {
+		if spec.Actions[i].Name == actionName {
+			action = &spec.Actions[i]
+			break
+		}
+	}
+	if action == nil {
+		return nil, fmt.Errorf("action %q not declared by plugin %q", actionName, pluginID)
+	}
+
+	switch action.Type {
+	case "record_upsert":
+		col := action.Collection
+		if col == "" {
+			col = "default"
+		}
+		rec := &store.PluginRecord{
+			ID:         uuid.New(),
+			PluginID:   pluginID,
+			Collection: col,
+			Data:       payload,
+		}
+		if err := m.store.UpsertPluginRecord(ctx, rec); err != nil {
+			return nil, err
+		}
+		return rec, nil
+	case "script":
+		if len(action.Command) == 0 {
+			return nil, fmt.Errorf("empty script command")
+		}
+		runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(runCtx, action.Command[0], action.Command[1:]...)
+		hideCmdWindow(cmd)
+		cmd.Dir = filepath.Join(m.workspaceDir, "harness", "plugins", pluginID)
+		cmd.Stdin = bytes.NewReader(payload)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return map[string]any{"output": string(out), "error": err.Error()}, err
+		}
+		return map[string]any{"output": string(out)}, nil
+	default:
+		return nil, fmt.Errorf("unsupported action type %q", action.Type)
+	}
+}
+
+// DynamicTools exposes active plugin actions as Eino BaseTools to the ChatModelAgent.
+func (m *Manager) DynamicTools(_ context.Context) []tool.BaseTool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []tool.BaseTool
+	for _, spec := range m.plugins {
+		for _, act := range spec.Actions {
+			pID := spec.ID
+			aName := act.Name
+			toolName := fmt.Sprintf("plugin_%s_%s", strings.ReplaceAll(pID, "-", "_"), aName)
+			desc := fmt.Sprintf("[%s] %s", spec.Name, act.Description)
+
+			type dynIn struct {
+				Payload map[string]any `json:"payload" jsonschema:"description=动作参数 JSON 对象"`
+			}
+			t, err := utils.InferTool(toolName, desc, func(ctx context.Context, in dynIn) (any, error) {
+				b, _ := json.Marshal(in.Payload)
+				return m.InvokeAction(ctx, pID, aName, b)
+			})
+			if err == nil {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}

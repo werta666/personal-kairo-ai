@@ -1,0 +1,290 @@
+package store
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type AppSettings struct {
+	LLMBaseURL         string `json:"llm_base_url"`
+	LLMAPIKey          string `json:"llm_api_key"`
+	LLMModel           string `json:"llm_model"`
+	ActiveProviderID   string `json:"active_provider_id"`
+	ActiveModelID      string `json:"active_model_id"`
+	ReasoningEffort    string `json:"reasoning_effort"`
+	HarnessAutoPropose bool   `json:"harness_auto_propose"`
+	Theme              string `json:"theme"`
+	WorkspaceDir       string `json:"workspace_dir"`
+}
+
+type LLMModelConfig struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Enabled           bool   `json:"enabled"`
+	SupportsVision    bool   `json:"supports_vision"`
+	SupportsReasoning bool   `json:"supports_reasoning"`
+	ReasoningEffort   string `json:"reasoning_effort"` // off | low | medium | high
+	MaxTokens         int    `json:"max_tokens"`
+	ContextWindow     int    `json:"context_window"`
+}
+
+type LLMProvider struct {
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	Adapter   string           `json:"adapter"` // openai_compat | deepseek | openai | gemini | anthropic_compat | ollama
+	BaseURL   string           `json:"base_url"`
+	APIKey    string           `json:"api_key"`
+	Enabled   bool             `json:"enabled"`
+	Models    []LLMModelConfig `json:"models"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+type Document struct {
+	ID          uuid.UUID       `json:"id"`
+	Kind        string          `json:"kind"` // library | memory | inbox
+	RelPath     string          `json:"rel_path"`
+	Title       string          `json:"title"`
+	MimeType    string          `json:"mime_type"`
+	SizeBytes   int64           `json:"size_bytes"`
+	SHA256      string          `json:"sha256"`
+	Tags        []string        `json:"tags"`
+	Frontmatter json.RawMessage `json:"frontmatter"`
+	Excerpt     string          `json:"excerpt"`
+	MTime       time.Time       `json:"mtime"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+type SearchHit struct {
+	DocID   uuid.UUID `json:"doc_id"`
+	Kind    string    `json:"kind"`
+	RelPath string    `json:"rel_path"`
+	Title   string    `json:"title"`
+	Tags    []string  `json:"tags"`
+	Snippet string    `json:"snippet"`
+	Score   float64   `json:"score"`
+}
+
+type Backlink struct {
+	SourceDocID uuid.UUID `json:"source_doc_id"`
+	SourceTitle string    `json:"source_title"`
+	SourcePath  string    `json:"source_path"`
+	Excerpt     string    `json:"excerpt"`
+}
+
+type GraphNode struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Deg   int    `json:"deg"`
+}
+
+type GraphEdge struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+type GraphData struct {
+	Nodes []GraphNode `json:"nodes"`
+	Edges []GraphEdge `json:"edges"`
+}
+
+type CalendarEvent struct {
+	ID        uuid.UUID       `json:"id"`
+	Title     string          `json:"title"`
+	Notes     string          `json:"notes"`
+	Kind      string          `json:"kind"` // reminder | skill_cron
+	StartAt   *time.Time      `json:"start_at,omitempty"`
+	CronExpr  string          `json:"cron_expr"`
+	SkillID   string          `json:"skill_id"`
+	Payload   json.RawMessage `json:"payload"`
+	Status    string          `json:"status"` // active | done | paused
+	LastRunAt *time.Time      `json:"last_run_at,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type SlotMatchRule struct {
+	Ext          []string `json:"ext" yaml:"ext"`
+	NameContains []string `json:"name_contains" yaml:"name_contains"`
+	Tag          string   `json:"tag" yaml:"tag"`
+	Kind         string   `json:"kind" yaml:"kind"`
+}
+
+type SkillSlotSpec struct {
+	Key      string        `json:"key" yaml:"key"`
+	Label    string        `json:"label" yaml:"label"`
+	Required bool          `json:"required" yaml:"required"`
+	Source   string        `json:"source" yaml:"source"` // file | memory
+	Match    SlotMatchRule `json:"match" yaml:"match"`
+}
+
+type WorkflowStepSpec struct {
+	ID              string `json:"id" yaml:"id"`
+	Title           string `json:"title" yaml:"title"`
+	Instruction     string `json:"instruction" yaml:"instruction"`
+	RequireApproval bool   `json:"require_approval" yaml:"require_approval"`
+}
+
+type SkillWorkflowSpec struct {
+	Steps []WorkflowStepSpec `json:"steps" yaml:"steps"`
+}
+
+type SkillOutputSpec struct {
+	Formats []string `json:"formats" yaml:"formats"`
+	Dir     string   `json:"dir" yaml:"dir"`
+}
+
+type Skill struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	DirPath     string            `json:"dir_path"`
+	TriggerMode string            `json:"trigger_mode"` // auto_when_full | ask_before_run | manual
+	Cycle       string            `json:"cycle"`        // ongoing | weekly | monthly
+	Slots       []SkillSlotSpec   `json:"slots"`
+	Workflow    SkillWorkflowSpec `json:"workflow"`
+	Output      SkillOutputSpec   `json:"output"`
+	Enabled     bool              `json:"enabled"`
+	SkillMD     string            `json:"skill_md,omitempty"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+}
+
+type SkillBatch struct {
+	ID          uuid.UUID              `json:"id"`
+	SkillID     string                 `json:"skill_id"`
+	BatchKey    string                 `json:"batch_key"`
+	Status      string                 `json:"status"` // collecting | ready | running | interrupted | completed | failed
+	FilledSlots map[string][]uuid.UUID `json:"filled_slots"`
+	UpdatedAt   time.Time              `json:"updated_at"`
+	CreatedAt   time.Time              `json:"created_at"`
+}
+
+type WorkflowRun struct {
+	ID            uuid.UUID       `json:"id"`
+	SkillID       string          `json:"skill_id"`
+	BatchID       *uuid.UUID      `json:"batch_id,omitempty"`
+	Status        string          `json:"status"`
+	CheckpointID  string          `json:"checkpoint_id"`
+	InterruptInfo json.RawMessage `json:"interrupt_info,omitempty"`
+	Summary       string          `json:"summary"`
+	ErrorMessage  string          `json:"error_message"`
+	StartedAt     time.Time       `json:"started_at"`
+	FinishedAt    *time.Time      `json:"finished_at,omitempty"`
+}
+
+type OutputRecord struct {
+	ID           uuid.UUID   `json:"id"`
+	RunID        *uuid.UUID  `json:"run_id,omitempty"`
+	SkillID      string      `json:"skill_id"`
+	Title        string      `json:"title"`
+	RelPath      string      `json:"rel_path"`
+	Format       string      `json:"format"`
+	Formats      []string    `json:"formats"`
+	SourceDocIDs []uuid.UUID `json:"source_doc_ids"`
+	CreatedAt    time.Time   `json:"created_at"`
+}
+
+type HarnessPlugin struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	Icon         string          `json:"icon"`
+	Version      string          `json:"version"`
+	Status       string          `json:"status"` // staging | active | disabled
+	SidebarEntry bool            `json:"sidebar_entry"`
+	Manifest     json.RawMessage `json:"manifest"`
+	UISchema     json.RawMessage `json:"ui_schema"`
+	InstalledAt  time.Time       `json:"installed_at"`
+}
+
+type PluginRecord struct {
+	ID         uuid.UUID       `json:"id"`
+	PluginID   string          `json:"plugin_id"`
+	Collection string          `json:"collection"`
+	Data       json.RawMessage `json:"data"`
+	CreatedAt  time.Time       `json:"created_at"`
+	UpdatedAt  time.Time       `json:"updated_at"`
+}
+
+type ChatSession struct {
+	ID          uuid.UUID `json:"id"`
+	Title       string    `json:"title"`
+	GroupName   string    `json:"group_name"`
+	WorkspaceID string    `json:"workspace_id"`
+	Pinned      bool      `json:"pinned"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type WorkspaceProfile struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	ReadDirs  []string  `json:"read_dirs"`
+	OutputDir string    `json:"output_dir"`
+	IsDefault bool      `json:"is_default"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type TraceStep struct {
+	Type       string `json:"type"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	DurationMs int64  `json:"duration_ms"`
+	Summary    string `json:"summary,omitempty"`
+}
+
+type ContextBreakdown struct {
+	System      int `json:"system"`
+	Tools       int `json:"tools"`
+	Skills      int `json:"skills"`
+	History     int `json:"history"`
+	ToolOutputs int `json:"tool_outputs"`
+}
+
+type ChatTelemetry struct {
+	ID               int64            `json:"id"`
+	SessionID        uuid.UUID        `json:"session_id"`
+	RoundIndex       int              `json:"round_index"`
+	ModelName        string           `json:"model_name"`
+	Status           string           `json:"status"`
+	PromptTokens     int              `json:"prompt_tokens"`
+	CompletionTokens int              `json:"completion_tokens"`
+	CachedTokens     int              `json:"cached_tokens"`
+	TotalTokens      int              `json:"total_tokens"`
+	ContextWindow    int              `json:"context_window"`
+	TTFTMs           int64            `json:"ttft_ms"`
+	DurationMs       int64            `json:"duration_ms"`
+	TokPerSec        float64          `json:"tok_per_sec"`
+	ToolSteps        int              `json:"tool_steps"`
+	UsageSource      string           `json:"usage_source"`
+	Breakdown        ContextBreakdown `json:"breakdown"`
+	Trace            []TraceStep      `json:"trace"`
+	ErrorMessage     string           `json:"error_message,omitempty"`
+	CreatedAt        time.Time        `json:"created_at"`
+}
+
+type SessionTelemetrySummary struct {
+	Rounds         int     `json:"rounds"`
+	TotalSteps     int     `json:"total_steps"`
+	TotalTokens    int     `json:"total_tokens"`
+	PromptTokens   int     `json:"prompt_tokens"`
+	CachedTokens   int     `json:"cached_tokens"`
+	CacheHitRate   float64 `json:"cache_hit_rate"`
+	ContextUsed    int     `json:"context_used"`
+	ContextWindow  int     `json:"context_window"`
+	ContextPercent float64 `json:"context_percent"`
+	AvgTokPerSec   float64 `json:"avg_tok_per_sec"`
+	ErrorCount     int     `json:"error_count"`
+}
+
+type ChatMessage struct {
+	ID        int64           `json:"id"`
+	SessionID uuid.UUID       `json:"session_id"`
+	Role      string          `json:"role"`
+	Content   string          `json:"content"`
+	ToolCalls json.RawMessage `json:"tool_calls"`
+	CreatedAt time.Time       `json:"created_at"`
+}

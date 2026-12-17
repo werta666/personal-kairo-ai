@@ -1,0 +1,699 @@
+import { useEffect, useState } from 'react'
+import {
+  X,
+  FolderOpen,
+  Cpu,
+  Sliders,
+  Sparkles,
+  Plus,
+  RefreshCw,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Brain,
+  Image as ImageIcon,
+  Trash2,
+  Zap,
+} from 'lucide-react'
+import { api, getWailsBridge, type LLMModelConfig, type LLMProvider } from '../lib/api'
+import { useAppStore } from '../store/useAppStore'
+import { ReasoningSlider } from './ReasoningSlider'
+
+type SettingsTab = 'providers' | 'general' | 'harness'
+
+const ADAPTER_OPTIONS = [
+  { value: 'openai_compat', label: 'OpenAI 兼容 / 第三方网关' },
+  { value: 'deepseek', label: 'DeepSeek 官方' },
+  { value: 'openai', label: 'OpenAI 官方' },
+  { value: 'gemini', label: 'Google Gemini (OpenAI 兼容)' },
+  { value: 'anthropic_compat', label: 'Anthropic / 中转兼容' },
+  { value: 'ollama', label: 'Ollama 本地模型' },
+]
+
+const MAX_TOKEN_PRESETS = [4096, 8192, 16384, 32768]
+const CTX_WINDOW_PRESETS = [
+  { label: '64K', val: 64000 },
+  { label: '128K', val: 128000 },
+  { label: '256K', val: 256000 },
+  { label: '512K', val: 512000 },
+  { label: '1M', val: 1000000 },
+]
+
+export function SettingsModal() {
+  const {
+    settingsOpen,
+    setSettingsOpen,
+    settings,
+    providers,
+    activeProviderID,
+    activeModelID,
+    plugins,
+    bootstrap,
+    refreshProviders,
+    selectActiveModel,
+    setTheme,
+    setActiveNav,
+    setWorkspaceModalOpen,
+    pushToast,
+  } = useAppStore()
+
+  const [tab, setTab] = useState<SettingsTab>('providers')
+  const [selectedProvID, setSelectedProvID] = useState<string>('custom-gateway')
+  const [draft, setDraft] = useState<LLMProvider | null>(null)
+  const [showKey, setShowKey] = useState(false)
+  const [fetching, setFetching] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null)
+  const [manualModelID, setManualModelID] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const [themeVal, setThemeVal] = useState('dark')
+  const [autoPropose, setAutoPropose] = useState(true)
+
+  useEffect(() => {
+    if (!settingsOpen) return
+    setThemeVal(settings?.theme || 'dark')
+    setAutoPropose(settings?.harness_auto_propose ?? true)
+    const initialID = activeProviderID || providers[0]?.id || 'custom-gateway'
+    setSelectedProvID(initialID)
+    const found = providers.find((p) => p.id === initialID) || providers[0] || null
+    setDraft(found ? structuredClone(found) : null)
+    setTestResult(null)
+  }, [settingsOpen, providers, activeProviderID, settings])
+
+  if (!settingsOpen) return null
+
+  const pickProvider = (p: LLMProvider) => {
+    setSelectedProvID(p.id)
+    setDraft(structuredClone(p))
+    setTestResult(null)
+  }
+
+  const addThirdPartyProvider = () => {
+    const id = `custom-${Date.now().toString(36)}`
+    const newProv: LLMProvider = {
+      id,
+      name: '新第三方服务商',
+      adapter: 'openai_compat',
+      base_url: 'https://api.example.com/v1',
+      api_key: '',
+      enabled: true,
+      models: [],
+    }
+    setSelectedProvID(id)
+    setDraft(newProv)
+    setTestResult(null)
+  }
+
+  const fetchModels = async () => {
+    if (!draft) return
+    setFetching(true)
+    setTestResult(null)
+    try {
+      const res = await api.fetchProviderModels(draft.adapter, draft.base_url, draft.api_key)
+      const existingMap = new Map(draft.models.map((m) => [m.id, m]))
+      const merged = res.models.map((m) => existingMap.get(m.id) || m)
+      for (const old of draft.models) {
+        if (!merged.some((m) => m.id === old.id)) merged.push(old)
+      }
+      const next = { ...draft, models: merged }
+      setDraft(next)
+      await api.saveProvider(next)
+      await refreshProviders()
+      pushToast({ title: '模型列表已更新', body: `共获取 ${res.models.length} 个可用模型`, kind: 'success' })
+    } catch (err: any) {
+      pushToast({ title: '获取模型失败', body: err?.message || '请检查地址与 Key', kind: 'warning' })
+    } finally {
+      setFetching(false)
+    }
+  }
+
+  const testConn = async () => {
+    if (!draft) return
+    setTesting(true)
+    setTestResult(null)
+    try {
+      const res = await api.testProvider(draft.adapter, draft.base_url, draft.api_key)
+      if (res.ok) {
+        setTestResult({ ok: true, msg: `连接成功 · ${res.latency_ms}ms · 发现 ${res.models_count ?? 0} 个模型` })
+      } else {
+        setTestResult({ ok: false, msg: res.error || '连接失败' })
+      }
+    } catch (err: any) {
+      setTestResult({ ok: false, msg: err?.message || '网络异常' })
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const addManualModel = () => {
+    if (!draft || !manualModelID.trim()) return
+    const id = manualModelID.trim()
+    if (draft.models.some((m) => m.id === id)) {
+      setManualModelID('')
+      return
+    }
+    const newModel: LLMModelConfig = {
+      id,
+      name: id,
+      enabled: true,
+      supports_vision: false,
+      supports_reasoning: false,
+      reasoning_effort: 'off',
+      max_tokens: 8192,
+      context_window: 128000,
+    }
+    setDraft({ ...draft, models: [...draft.models, newModel] })
+    setManualModelID('')
+  }
+
+  const updateModel = (idx: number, patch: Partial<LLMModelConfig>) => {
+    if (!draft) return
+    const copy = [...draft.models]
+    copy[idx] = { ...copy[idx], ...patch }
+    setDraft({ ...draft, models: copy })
+  }
+
+  const removeModel = (idx: number) => {
+    if (!draft) return
+    setDraft({ ...draft, models: draft.models.filter((_, i) => i !== idx) })
+  }
+
+  const saveProviderDraft = async () => {
+    if (!draft) return
+    setSaving(true)
+    try {
+      const saved = await api.saveProvider(draft)
+      await refreshProviders()
+      if (saved.id === activeProviderID && saved.models.length > 0 && !saved.models.some((m) => m.id === activeModelID)) {
+        await selectActiveModel(saved.id, saved.models[0].id, saved.models[0].reasoning_effort)
+      }
+      pushToast({ title: '服务商配置已保存', body: saved.name, kind: 'success' })
+    } catch (err: any) {
+      pushToast({ title: '保存失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const saveGeneralAndHarness = async () => {
+    if (!settings) return
+    setSaving(true)
+    try {
+      await api.saveSettings({
+        ...settings,
+        theme: themeVal,
+        harness_auto_propose: autoPropose,
+      })
+      setTheme(themeVal as 'light' | 'dark' | 'system')
+      await bootstrap()
+      pushToast({ title: '偏好已保存', body: '系统设置已生效', kind: 'success' })
+      setSettingsOpen(false)
+    } catch (err: any) {
+      pushToast({ title: '保存失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const activePluginsCount = plugins.filter((p) => p.status === 'active').length
+  const stagingPluginsCount = plugins.filter((p) => p.status === 'staging').length
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs"
+      onClick={() => setSettingsOpen(false)}
+    >
+      <div
+        className="flex h-[640px] w-full max-w-4xl overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-float)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Left System Settings Sidebar */}
+        <div className="flex w-48 shrink-0 flex-col justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-3.5">
+          <div>
+            <div className="mb-4 px-2">
+              <div className="text-[15px] font-semibold">Kairo 设置</div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">模型、工作区与自拓展</div>
+            </div>
+            <div className="space-y-1">
+              <button
+                onClick={() => setTab('providers')}
+                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
+                  tab === 'providers' ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5'
+                }`}
+              >
+                <Cpu className="h-4 w-4" /> 模型与服务商
+              </button>
+              <button
+                onClick={() => setTab('general')}
+                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
+                  tab === 'general' ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5'
+                }`}
+              >
+                <Sliders className="h-4 w-4" /> 外观与工作区
+              </button>
+              <button
+                onClick={() => setTab('harness')}
+                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
+                  tab === 'harness' ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5'
+                }`}
+              >
+                <Sparkles className="h-4 w-4" /> AI 自我拓展
+              </button>
+            </div>
+          </div>
+
+          <button onClick={() => setSettingsOpen(false)} className="apple-btn-secondary w-full py-1.5 text-[12px]">
+            完成关闭
+          </button>
+        </div>
+
+        {/* Main Content */}
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-3.5">
+            <div className="text-[15px] font-semibold">
+              {tab === 'providers' && '模型服务商与多模态 / 思考能力适配'}
+              {tab === 'general' && '外观与 Local-First 工作区'}
+              {tab === 'harness' && 'AI 自我模块化拓展（DeepSeek Harness）'}
+            </div>
+            <button onClick={() => setSettingsOpen(false)} className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-black/5 dark:hover:bg-white/10">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {tab === 'providers' && (
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {/* Provider List */}
+              <div className="flex w-52 shrink-0 flex-col justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="space-y-1 overflow-y-auto">
+                  {providers.map((p) => {
+                    const isSel = selectedProvID === p.id
+                    const isActive = activeProviderID === p.id
+                    return (
+                      <button
+                        key={p.id}
+                        onClick={() => pickProvider(p)}
+                        className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12.5px] transition ${
+                          isSel
+                            ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                            : 'text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 truncate">
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${p.enabled ? 'bg-emerald-500' : 'bg-[var(--text-secondary)]/40'}`} />
+                            <span className="truncate">{p.name}</span>
+                          </div>
+                          <div className="mt-0.5 truncate pl-3 text-[10.5px] text-[var(--text-secondary)]">
+                            {p.models.length} 模型{isActive ? ' · 当前使用' : ''}
+                          </div>
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+                <button
+                  onClick={addThirdPartyProvider}
+                  className="apple-btn-secondary mt-2 flex w-full items-center justify-center gap-1.5 py-1.5 text-[12px]"
+                >
+                  <Plus className="h-3.5 w-3.5" /> 添加第三方服务商
+                </button>
+              </div>
+
+              {/* Provider & Model Editor */}
+              {draft && (
+                <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">服务商名称</label>
+                      <input
+                        value={draft.name}
+                        onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                        className="apple-input w-full px-3 py-1.5 text-[13px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">协议适配器</label>
+                      <select
+                        value={draft.adapter}
+                        onChange={(e) => setDraft({ ...draft, adapter: e.target.value })}
+                        className="apple-input w-full px-3 py-1.5 text-[13px]"
+                      >
+                        {ADAPTER_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      API 地址（支持直接填写含 /v1/chat/completions 或 /v1 的地址，自动适配）
+                    </label>
+                    <input
+                      value={draft.base_url}
+                      onChange={(e) => setDraft({ ...draft, base_url: e.target.value })}
+                      placeholder="https://api.deepseek.com/v1"
+                      className="apple-input w-full px-3 py-1.5 font-mono text-[12px]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">API Key</label>
+                    <div className="relative flex items-center">
+                      <input
+                        type={showKey ? 'text' : 'password'}
+                        value={draft.api_key}
+                        onChange={(e) => setDraft({ ...draft, api_key: e.target.value })}
+                        placeholder="sk-..."
+                        className="apple-input w-full py-1.5 pl-3 pr-9 font-mono text-[12px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowKey(!showKey)}
+                        className="absolute right-2.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Action row: fetch models, test connection, save */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-canvas)] p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void fetchModels()}
+                        disabled={fetching}
+                        className="apple-btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-[12px]"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${fetching ? 'animate-spin' : ''}`} />
+                        {fetching ? '拉取中...' : '获取模型'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void testConn()}
+                        disabled={testing}
+                        className="apple-btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-[12px]"
+                      >
+                        <Zap className="h-3.5 w-3.5 text-amber-500" />
+                        {testing ? '检测中...' : '测试连通'}
+                      </button>
+                      <label className="ml-1 flex items-center gap-1.5 text-[12px]">
+                        <input
+                          type="checkbox"
+                          checked={draft.enabled}
+                          onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+                        />
+                        启用
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {providers.some((p) => p.id === draft.id) && draft.id !== 'custom-gateway' && draft.id !== 'deepseek' && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.deleteProvider(draft.id)
+                            await refreshProviders()
+                            setDraft(providers[0] || null)
+                          }}
+                          className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-red-500"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void saveProviderDraft()}
+                        disabled={saving}
+                        className="apple-btn-primary px-3.5 py-1.5 text-[12px]"
+                      >
+                        {saving ? '保存中...' : '保存服务商'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {testResult && (
+                    <div
+                      className={`rounded-xl px-3 py-2 text-[12px] ${
+                        testResult.ok ? 'bg-emerald-500/10 text-emerald-500' : 'bg-red-500/10 text-red-400'
+                      }`}
+                    >
+                      {testResult.msg}
+                    </div>
+                  )}
+
+                  {/* Per-model capability configuration */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12.5px] font-semibold">模型能力配置（{draft.models.length}）</span>
+                      <div className="flex gap-1.5">
+                        <input
+                          value={manualModelID}
+                          onChange={(e) => setManualModelID(e.target.value)}
+                          placeholder="手动添加模型 ID"
+                          className="apple-input px-2.5 py-1 text-[11.5px]"
+                        />
+                        <button type="button" onClick={addManualModel} className="apple-btn-secondary px-2.5 py-1 text-[11.5px]">
+                          添加
+                        </button>
+                      </div>
+                    </div>
+
+                    {draft.models.map((m, idx) => {
+                      const isCurrentDefault = activeProviderID === draft.id && activeModelID === m.id
+                      return (
+                        <div key={m.id} className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={m.enabled}
+                                onChange={(e) => updateModel(idx, { enabled: e.target.checked })}
+                              />
+                              <span className="font-mono text-[13px] font-semibold">{m.id}</span>
+                              {isCurrentDefault && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+                                  <CheckCircle2 className="h-3 w-3" /> 当前对话模型
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              {!isCurrentDefault && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await api.saveProvider(draft)
+                                    await refreshProviders()
+                                    await selectActiveModel(draft.id, m.id, m.reasoning_effort)
+                                    pushToast({ title: '已切换默认模型', body: `${draft.name} · ${m.id}`, kind: 'success' })
+                                  }}
+                                  className="apple-btn-secondary px-2.5 py-1 text-[11px]"
+                                >
+                                  设为当前使用
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => removeModel(idx)}
+                                className="text-[var(--text-secondary)] hover:text-red-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Capability toggles & clean vertical dropdowns + Codex-style ReasoningSlider */}
+                          <div className="space-y-3 pt-1.5 text-[12px]">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={m.supports_vision}
+                                  onChange={(e) => updateModel(idx, { supports_vision: e.target.checked })}
+                                />
+                                <ImageIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
+                                <span>支持识图</span>
+                              </label>
+
+                              <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={m.supports_reasoning}
+                                  onChange={(e) =>
+                                    updateModel(idx, {
+                                      supports_reasoning: e.target.checked,
+                                      reasoning_effort: e.target.checked ? (m.reasoning_effort === 'off' ? 'medium' : m.reasoning_effort) : 'off',
+                                    })
+                                  }
+                                />
+                                <Brain className="h-3.5 w-3.5 text-purple-400" />
+                                <span>支持思考</span>
+                              </label>
+                            </div>
+
+                            {m.supports_reasoning && (
+                              <ReasoningSlider
+                                compact
+                                value={m.reasoning_effort}
+                                onChange={(lvl) => updateModel(idx, { reasoning_effort: lvl })}
+                              />
+                            )}
+
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                              <div>
+                                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">最大输出 Token</label>
+                                <select
+                                  value={String(m.max_tokens || 8192)}
+                                  onChange={(e) => updateModel(idx, { max_tokens: Number(e.target.value) })}
+                                  className="apple-input w-full px-3 py-1.5 text-[12px] tabular-nums"
+                                >
+                                  {MAX_TOKEN_PRESETS.map((v) => (
+                                    <option key={v} value={String(v)}>
+                                      {v / 1024}K ({v})
+                                    </option>
+                                  ))}
+                                  <option value="65536">64K (65536)</option>
+                                  {!MAX_TOKEN_PRESETS.includes(m.max_tokens) && m.max_tokens !== 65536 && (
+                                    <option value={String(m.max_tokens)}>{m.max_tokens}</option>
+                                  )}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">上下文窗口</label>
+                                <select
+                                  value={String(m.context_window || 128000)}
+                                  onChange={(e) => updateModel(idx, { context_window: Number(e.target.value) })}
+                                  className="apple-input w-full px-3 py-1.5 text-[12px] tabular-nums"
+                                >
+                                  {CTX_WINDOW_PRESETS.map((c) => (
+                                    <option key={c.val} value={String(c.val)}>
+                                      {c.label} ({c.val.toLocaleString()})
+                                    </option>
+                                  ))}
+                                  {!CTX_WINDOW_PRESETS.some((c) => c.val === m.context_window) && (
+                                    <option value={String(m.context_window)}>{m.context_window}</option>
+                                  )}
+                                </select>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === 'general' && (
+            <div className="flex flex-1 flex-col justify-between p-6">
+              <div className="space-y-5">
+                <div>
+                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">外观主题</label>
+                  <select
+                    value={themeVal}
+                    onChange={(e) => setThemeVal(e.target.value)}
+                    className="apple-input w-64 px-3 py-2 text-[13px]"
+                  >
+                    <option value="dark">深色专注</option>
+                    <option value="light">浅色简洁</option>
+                    <option value="system">跟随系统</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">本地工作区根目录（Local-First）</label>
+                  <div className="flex items-center gap-2">
+                    <input value={settings?.workspace_dir || ''} readOnly className="apple-input flex-1 px-3 py-2 text-[12px] text-[var(--text-secondary)]" />
+                    <button
+                      onClick={() => void getWailsBridge()?.OpenWorkspace?.()}
+                      className="apple-btn-secondary flex items-center gap-1.5 px-3 py-2 text-[12px]"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" /> 打开
+                    </button>
+                  </div>
+                </div>
+
+                <div className="apple-card flex items-center justify-between p-4">
+                  <div>
+                    <div className="text-[13.5px] font-semibold">工作区读取与产出目录</div>
+                    <div className="mt-0.5 text-[12px] text-[var(--text-secondary)]">自由挂载本地参考文件夹与默认产出目录</div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      setSettingsOpen(false)
+                      setWorkspaceModalOpen(true)
+                    }}
+                    className="apple-btn-secondary px-3 py-1.5 text-[12px]"
+                  >
+                    管理工作区
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button onClick={() => void saveGeneralAndHarness()} disabled={saving} className="apple-btn-primary px-4 py-2 text-[13px]">
+                  {saving ? '保存中...' : '保存设置'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'harness' && (
+            <div className="flex flex-1 flex-col justify-between p-6">
+              <div className="space-y-4">
+                <div className="apple-card flex items-start justify-between gap-4 p-4">
+                  <div>
+                    <div className="text-[14px] font-semibold">允许 AI 自主拓展模块与技能</div>
+                    <div className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                      开启后，AI 助手在对话中可直接调用 <code className="rounded bg-[var(--bg-subtle)] px-1">propose_harness_plugin</code> 与{' '}
+                      <code className="rounded bg-[var(--bg-subtle)] px-1">create_or_update_skill</code> 为自己生成新的侧边栏入口、数据表和自动化技能，并在你审批后热加载生效。
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={autoPropose}
+                    onChange={(e) => setAutoPropose(e.target.checked)}
+                    className="mt-1 h-4 w-4"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="apple-card p-4">
+                    <div className="text-[12px] text-[var(--text-secondary)]">已激活扩展模块</div>
+                    <div className="mt-1 text-[24px] font-semibold tabular-nums">{activePluginsCount}</div>
+                  </div>
+                  <div className="apple-card p-4">
+                    <div className="text-[12px] text-[var(--text-secondary)]">待审批草案</div>
+                    <div className="mt-1 text-[24px] font-semibold tabular-nums text-amber-500">{stagingPluginsCount}</div>
+                  </div>
+                </div>
+
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setActiveNav('harness-studio')
+                  }}
+                  className="apple-btn-secondary px-3.5 py-2 text-[12.5px]"
+                >
+                  前往模块扩展中心审批或管理 →
+                </button>
+              </div>
+
+              <div className="flex justify-end">
+                <button onClick={() => void saveGeneralAndHarness()} disabled={saving} className="apple-btn-primary px-4 py-2 text-[13px]">
+                  {saving ? '保存中...' : '保存设置'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
