@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { Component, useEffect, type ErrorInfo, type ReactNode } from 'react'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { CommandPalette } from './components/CommandPalette'
@@ -14,6 +14,39 @@ import { OutputsView } from './features/outputs/OutputsView'
 import { HarnessStudioView } from './features/harness/HarnessStudioView'
 import { SchemaRenderer } from './features/harness/SchemaRenderer'
 import { useAppStore } from './store/useAppStore'
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Kairo UI ErrorBoundary caught:', error, info)
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] p-6 text-center text-[var(--text-primary)]">
+          <div className="text-[16px] font-semibold">界面渲染遇到异常</div>
+          <div className="max-w-md rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 text-[12px] text-[var(--text-secondary)]">
+            {this.state.error.message || '未知渲染错误'}
+          </div>
+          <button
+            type="button"
+            onClick={() => this.setState({ error: null })}
+            className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+          >
+            恢复界面
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 export function App() {
   const { activeNav, sidebarCollapsed, plugins, backendReady, backendError, bootstrap, connectSSE } = useAppStore()
@@ -77,4 +110,10 @@ export function App() {
   )
 }
 
-export default App
+export default function RootApp() {
+  return (
+    <AppErrorBoundary>
+      <App />
+    </AppErrorBoundary>
+  )
+}

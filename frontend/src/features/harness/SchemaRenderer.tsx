@@ -1,19 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Trash2, Plus } from 'lucide-react'
+import { Trash2, Plus, Pencil, Search, ChevronDown, ChevronRight, Check, X, Sparkles } from 'lucide-react'
 import { api, type HarnessPlugin, type PluginRecord, type UIBlock } from '../../lib/api'
 import { useAppStore } from '../../store/useAppStore'
 
-export function SchemaRenderer({ plugin }: { plugin: HarnessPlugin }) {
-  const { pushToast } = useAppStore()
+export function SchemaRenderer({ plugin, previewOnly = false }: { plugin: HarnessPlugin; previewOnly?: boolean }) {
+  const { pushToast, setActiveNav } = useAppStore()
   const [recordsByCol, setRecordsByCol] = useState<Record<string, PluginRecord[]>>({})
+  const [activeFilter, setActiveFilter] = useState<{ field?: string; equals?: string } | null>(null)
 
-  const collections = Array.from(
-    new Set((plugin.ui_schema || []).map((b) => b.collection || 'default')),
-  )
+  const collections = Array.from(new Set((plugin.ui_schema || []).map((b) => b.collection || 'default')))
 
   const reloadAll = async () => {
+    if (previewOnly) return
     const entries = await Promise.all(
       collections.map(async (col) => [col, await api.listPluginRecords(plugin.id, col).catch(() => [])] as const),
     )
@@ -22,19 +22,43 @@ export function SchemaRenderer({ plugin }: { plugin: HarnessPlugin }) {
 
   useEffect(() => {
     void reloadAll()
+    setActiveFilter(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [plugin.id])
+  }, [plugin.id, previewOnly])
+
+  const formFieldsByCol = useMemo(() => {
+    const map: Record<string, NonNullable<UIBlock['fields']>> = {}
+    for (const blk of plugin.ui_schema || []) {
+      if (blk.type === 'record_form' && blk.fields) {
+        map[blk.collection || 'default'] = blk.fields
+      }
+    }
+    return map
+  }, [plugin.ui_schema])
 
   return (
-    <div className="mx-auto max-w-5xl space-y-5 p-7">
-      <div>
-        <div className="flex items-center gap-2">
-          <h1 className="m-0 text-[26px] font-semibold tracking-tight">{plugin.name}</h1>
-          <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-            Harness v{plugin.version}
-          </span>
+    <div className={previewOnly ? 'space-y-4 p-4' : 'mx-auto max-w-5xl space-y-5 p-7'}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className={previewOnly ? 'm-0 text-[20px] font-semibold' : 'm-0 text-[26px] font-semibold tracking-tight'}>
+              {plugin.name}
+            </h1>
+            <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)] tabular-nums">
+              v{plugin.version}
+            </span>
+          </div>
+          <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{plugin.description}</p>
         </div>
-        <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{plugin.description}</p>
+
+        {!previewOnly && (
+          <button
+            onClick={() => setActiveNav('harness-studio')}
+            className="apple-btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-[12px]"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" /> 编辑 / 迭代模块
+          </button>
+        )}
       </div>
 
       {(plugin.ui_schema || []).map((blk, idx) => (
@@ -43,6 +67,10 @@ export function SchemaRenderer({ plugin }: { plugin: HarnessPlugin }) {
           plugin={plugin}
           block={blk}
           records={recordsByCol[blk.collection || 'default'] || []}
+          formFields={formFieldsByCol[blk.collection || 'default'] || []}
+          activeFilter={activeFilter}
+          onFilterChange={setActiveFilter}
+          previewOnly={previewOnly}
           onChanged={reloadAll}
           onNotify={(title, body) => pushToast({ title, body, kind: 'success' })}
         />
@@ -55,16 +83,28 @@ function BlockRenderer({
   plugin,
   block,
   records,
+  formFields,
+  activeFilter,
+  onFilterChange,
+  previewOnly,
   onChanged,
   onNotify,
 }: {
   plugin: HarnessPlugin
   block: UIBlock
   records: PluginRecord[]
+  formFields: NonNullable<UIBlock['fields']>
+  activeFilter: { field?: string; equals?: string } | null
+  onFilterChange: (f: { field?: string; equals?: string } | null) => void
+  previewOnly: boolean
   onChanged: () => Promise<void>
   onNotify: (t: string, b: string) => void
 }) {
   const [formData, setFormData] = useState<Record<string, any>>({})
+  const [formOpen, setFormOpen] = useState(true)
+  const [tableSearch, setTableSearch] = useState('')
+  const [editingRec, setEditingRec] = useState<PluginRecord | null>(null)
+  const [editDraft, setEditDraft] = useState<Record<string, any>>({})
 
   if (block.type === 'kpi_grid') {
     const metrics = block.metrics || []
@@ -78,11 +118,40 @@ function BlockRenderer({
           } else if (m.agg === 'sum' && m.field) {
             val = records.reduce((acc, r) => acc + Number(r.data?.[m.field!] || 0), 0)
           }
+          const isSelected =
+            (m.agg === 'count' && !activeFilter) ||
+            (m.agg === 'count_where' && activeFilter?.field === m.field && activeFilter?.equals === m.equals)
+          const dotColor =
+            m.tone === 'amber'
+              ? 'bg-amber-500'
+              : m.tone === 'green'
+                ? 'bg-emerald-500'
+                : m.tone === 'red'
+                  ? 'bg-red-500'
+                  : 'bg-[var(--accent)]'
+
           return (
-            <div key={i} className="apple-card p-4">
-              <div className="text-[12px] text-[var(--text-secondary)]">{m.label}</div>
-              <div className="mt-1 text-[26px] font-semibold tracking-tight tabular-nums">{val}</div>
-            </div>
+            <button
+              key={i}
+              type="button"
+              onClick={() => {
+                if (m.agg === 'count') onFilterChange(null)
+                else if (m.agg === 'count_where' && m.field) {
+                  onFilterChange(
+                    activeFilter?.equals === m.equals ? null : { field: m.field, equals: m.equals },
+                  )
+                }
+              }}
+              className={`apple-card p-4 text-left transition ${
+                isSelected ? 'ring-1 ring-[var(--accent)]/50' : 'hover:border-[var(--accent)]/30'
+              }`}
+            >
+              <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span className={`h-2 w-2 rounded-full ${dotColor}`} />
+                <span>{m.label}</span>
+              </div>
+              <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums">{val}</div>
+            </button>
           )
         })}
       </div>
@@ -94,56 +163,139 @@ function BlockRenderer({
     const col = block.collection || 'default'
     const submit = async (e: React.FormEvent) => {
       e.preventDefault()
-      await api.upsertPluginRecord(plugin.id, col, formData)
+      if (previewOnly) return
+      const payload = { ...formData }
+      for (const f of fields) {
+        if (f.type === 'select' && !payload[f.key] && f.options?.length) {
+          payload[f.key] = f.options[0]
+        }
+      }
+      await api.upsertPluginRecord(plugin.id, col, payload)
       setFormData({})
       await onChanged()
-      onNotify(plugin.name, '已新增记录')
+      onNotify(plugin.name, '已新增登记记录')
     }
     return (
-      <form onSubmit={submit} className="apple-card p-5">
-        <div className="mb-3 text-[14px] font-semibold">{block.title || '新增记录'}</div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-          {fields.map((f) =>
-            f.type === 'select' ? (
-              <select
-                key={f.key}
-                value={formData[f.key] || ''}
-                required={f.required}
-                onChange={(e) => setFormData({ ...formData, [f.key]: e.target.value })}
-                className="apple-input px-3 py-2 text-[13px]"
-              >
-                <option value="">选择{f.label}</option>
-                {(f.options || []).map((opt) => (
-                  <option key={opt} value={opt}>{opt}</option>
-                ))}
-              </select>
-            ) : (
-              <input
-                key={f.key}
-                type={f.type === 'date' ? 'date' : f.type === 'number' ? 'number' : 'text'}
-                required={f.required}
-                value={formData[f.key] || ''}
-                onChange={(e) => setFormData({ ...formData, [f.key]: e.target.value })}
-                placeholder={f.label}
-                className="apple-input px-3 py-2 text-[13px]"
-              />
-            ),
-          )}
-        </div>
-        <button type="submit" className="apple-btn-primary mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px]">
-          <Plus className="h-3.5 w-3.5" /> 提交保存
+      <div className="apple-card overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setFormOpen(!formOpen)}
+          className="flex w-full items-center justify-between px-5 py-3 text-left text-[13.5px] font-semibold hover:bg-[var(--bg-canvas)]/50"
+        >
+          <span className="flex items-center gap-2">
+            <Plus className="h-4 w-4 text-[var(--accent)]" />
+            {block.title || '快速登记'}
+          </span>
+          {formOpen ? <ChevronDown className="h-4 w-4 opacity-50" /> : <ChevronRight className="h-4 w-4 opacity-50" />}
         </button>
-      </form>
+
+        {formOpen && (
+          <form onSubmit={submit} className="border-t border-[var(--border-hairline)] p-5 pt-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              {fields.map((f) => (
+                <div key={f.key}>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{f.label}</label>
+                  {f.type === 'select' ? (
+                    <select
+                      value={formData[f.key] || ''}
+                      required={f.required}
+                      onChange={(e) => setFormData({ ...formData, [f.key]: e.target.value })}
+                      className="apple-input w-full px-3 py-2 text-[13px]"
+                    >
+                      <option value="">请选择...</option>
+                      {(f.options || []).map((opt) => (
+                        <option key={opt} value={opt}>{opt}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type={f.type === 'date' ? 'date' : f.type === 'number' ? 'number' : 'text'}
+                      required={f.required}
+                      value={formData[f.key] || ''}
+                      onChange={(e) => setFormData({ ...formData, [f.key]: e.target.value })}
+                      placeholder={f.label}
+                      className="apple-input w-full px-3 py-2 text-[13px]"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="mt-3.5 flex justify-end">
+              <button type="submit" className="apple-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-[12.5px]">
+                <Plus className="h-3.5 w-3.5" /> 登记保存
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
     )
   }
 
   if (block.type === 'data_table') {
     const cols = block.columns || []
+    const col = block.collection || 'default'
+    const statusField = formFields.find((f) => f.key === 'status' || f.type === 'select')
+    const statusOptions = statusField?.options || ['进行中', '待续签', '已归档']
+
+    const filteredRecords = records.filter((r) => {
+      if (activeFilter?.field && String(r.data?.[activeFilter.field] ?? '') !== String(activeFilter.equals ?? '')) {
+        return false
+      }
+      if (tableSearch.trim()) {
+        const q = tableSearch.trim().toLowerCase()
+        const joined = Object.values(r.data || {}).join(' ').toLowerCase()
+        if (!joined.includes(q)) return false
+      }
+      return true
+    })
+
+    const cycleStatus = async (r: PluginRecord, key: string) => {
+      if (previewOnly) return
+      const cur = String(r.data?.[key] ?? '')
+      const idx = statusOptions.indexOf(cur)
+      const next = statusOptions[(idx + 1) % statusOptions.length]
+      await api.upsertPluginRecord(plugin.id, col, { ...r.data, [key]: next }, r.id)
+      await onChanged()
+      onNotify(plugin.name, `状态已切换为「${next}」`)
+    }
+
+    const saveEdit = async () => {
+      if (!editingRec || previewOnly) return
+      await api.upsertPluginRecord(plugin.id, col, editDraft, editingRec.id)
+      setEditingRec(null)
+      await onChanged()
+      onNotify(plugin.name, '记录已更新')
+    }
+
     return (
       <div className="apple-card overflow-hidden">
-        <div className="border-b border-[var(--border-hairline)] px-5 py-3.5 text-[14px] font-semibold">
-          {block.title || '数据列表'}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-5 py-3">
+          <div className="flex items-center gap-2.5">
+            <span className="text-[14px] font-semibold">{block.title || '台账明细'}</span>
+            <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
+              {filteredRecords.length} 条
+            </span>
+            {activeFilter && (
+              <button
+                onClick={() => onFilterChange(null)}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] text-[var(--accent)]"
+              >
+                筛选：{activeFilter.equals} <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          <div className="relative w-52">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <input
+              value={tableSearch}
+              onChange={(e) => setTableSearch(e.target.value)}
+              placeholder="搜索名称、对接人..."
+              className="apple-input w-full py-1 pl-8 pr-2.5 text-[12px]"
+            />
+          </div>
         </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-[13px]">
             <thead className="bg-[var(--bg-canvas)] text-[11px] text-[var(--text-secondary)]">
@@ -151,40 +303,122 @@ function BlockRenderer({
                 {cols.map((c) => (
                   <th key={c.key} className="px-4 py-2.5 font-medium">{c.label}</th>
                 ))}
-                <th className="w-12 px-4 py-2.5" />
+                <th className="w-20 px-4 py-2.5 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {records.map((r) => (
-                <tr key={r.id} className="hover:bg-[var(--bg-canvas)]">
-                  {cols.map((c) => (
-                    <td key={c.key} className="px-4 py-2.5 tabular-nums">
-                      {c.type === 'badge' ? (
-                        <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px]">
-                          {String(r.data?.[c.key] ?? '-')}
-                        </span>
+              {filteredRecords.map((r) => {
+                const isEditing = editingRec?.id === r.id
+                return (
+                  <tr key={r.id} className="hover:bg-[var(--bg-canvas)]/60">
+                    {cols.map((c) => {
+                      const val = String(r.data?.[c.key] ?? '-')
+                      if (isEditing) {
+                        const fieldDef = formFields.find((f) => f.key === c.key)
+                        return (
+                          <td key={c.key} className="px-3 py-2">
+                            {fieldDef?.type === 'select' ? (
+                              <select
+                                value={editDraft[c.key] || ''}
+                                onChange={(e) => setEditDraft({ ...editDraft, [c.key]: e.target.value })}
+                                className="apple-input w-full px-2 py-1 text-[12px]"
+                              >
+                                {(fieldDef.options || []).map((opt) => (
+                                  <option key={opt} value={opt}>{opt}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type={c.type === 'date' ? 'date' : c.type === 'number' ? 'number' : 'text'}
+                                value={editDraft[c.key] ?? ''}
+                                onChange={(e) => setEditDraft({ ...editDraft, [c.key]: e.target.value })}
+                                className="apple-input w-full px-2 py-1 text-[12px]"
+                              />
+                            )}
+                          </td>
+                        )
+                      }
+
+                      if (c.type === 'badge') {
+                        return (
+                          <td key={c.key} className="px-4 py-2.5">
+                            <button
+                              type="button"
+                              title="点击快速切换状态"
+                              onClick={() => void cycleStatus(r, c.key)}
+                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-80 ${badgeTone(val)}`}
+                            >
+                              {val}
+                            </button>
+                          </td>
+                        )
+                      }
+
+                      if (c.type === 'date') {
+                        const urgency = dueUrgency(val, String(r.data?.status ?? ''))
+                        return (
+                          <td key={c.key} className="px-4 py-2.5 tabular-nums">
+                            <span>{val}</span>
+                            {urgency === 'overdue' && (
+                              <span className="ml-1.5 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] text-red-400">已逾期</span>
+                            )}
+                            {urgency === 'soon' && (
+                              <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-400">临近</span>
+                            )}
+                          </td>
+                        )
+                      }
+
+                      return (
+                        <td key={c.key} className="px-4 py-2.5 tabular-nums font-medium">
+                          {val}
+                        </td>
+                      )
+                    })}
+
+                    <td className="px-4 py-2.5 text-right">
+                      {isEditing ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button onClick={() => void saveEdit()} className="rounded p-1 text-emerald-500 hover:bg-emerald-500/10">
+                            <Check className="h-3.5 w-3.5" />
+                          </button>
+                          <button onClick={() => setEditingRec(null)} className="rounded p-1 text-[var(--text-secondary)] hover:bg-black/5">
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       ) : (
-                        String(r.data?.[c.key] ?? '-')
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => {
+                              setEditingRec(r)
+                              setEditDraft({ ...(r.data || {}) })
+                            }}
+                            title="编辑记录"
+                            className="rounded p-1 text-[var(--text-secondary)] hover:text-[var(--accent)]"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            onClick={async () => {
+                              if (previewOnly) return
+                              await api.deletePluginRecord(plugin.id, r.id)
+                              await onChanged()
+                            }}
+                            title="删除记录"
+                            className="rounded p-1 text-[var(--text-secondary)] hover:text-red-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </td>
-                  ))}
-                  <td className="px-4 py-2.5 text-right">
-                    <button
-                      onClick={async () => {
-                        await api.deletePluginRecord(plugin.id, r.id)
-                        await onChanged()
-                      }}
-                      className="text-[var(--text-secondary)] hover:text-red-500"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {records.length === 0 && (
+                  </tr>
+                )
+              })}
+              {filteredRecords.length === 0 && (
                 <tr>
                   <td colSpan={cols.length + 1} className="py-10 text-center text-[12px] text-[var(--text-secondary)]">
-                    暂无数据记录
+                    {previewOnly ? '预览模式下暂无示例记录' : '暂无符合条件的记录'}
                   </td>
                 </tr>
               )}
@@ -213,6 +447,7 @@ function BlockRenderer({
             <button
               key={i}
               onClick={async () => {
+                if (previewOnly) return
                 await api.invokePluginAction(plugin.id, a.action, {})
                 await onChanged()
                 onNotify(plugin.name, `已执行动作：${a.label}`)
@@ -228,4 +463,21 @@ function BlockRenderer({
   }
 
   return null
+}
+
+function badgeTone(status: string): string {
+  if (status.includes('待') || status.includes('预警')) return 'bg-amber-500/15 text-amber-500'
+  if (status.includes('归档') || status.includes('完成') || status.includes('已')) return 'bg-emerald-500/15 text-emerald-500'
+  if (status.includes('逾期') || status.includes('异常')) return 'bg-red-500/15 text-red-400'
+  return 'bg-[var(--accent-soft)] text-[var(--accent)]'
+}
+
+function dueUrgency(dateStr: string, status: string): 'none' | 'soon' | 'overdue' {
+  if (!dateStr || dateStr === '-' || status.includes('归档') || status.includes('完成')) return 'none'
+  const t = Date.parse(dateStr)
+  if (Number.isNaN(t)) return 'none'
+  const diffDays = (t - Date.now()) / (1000 * 3600 * 24)
+  if (diffDays < -1) return 'overdue'
+  if (diffDays <= 7) return 'soon'
+  return 'none'
 }

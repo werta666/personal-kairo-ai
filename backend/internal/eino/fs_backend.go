@@ -19,7 +19,15 @@ type WorkspaceFS struct {
 	root       string
 	readRoots  []string
 	outputRoot string
+	// writeReadRoots allows writes inside user-mounted read roots ("完全权限" mode only).
+	writeReadRoots bool
 }
+
+// AllowReadRootWrites enables writes into mounted read directories (full permission).
+func (w *WorkspaceFS) AllowReadRootWrites() { w.writeReadRoots = true }
+
+// ResolveReadPath exposes the sandboxed read resolution for Kairo tools.
+func (w *WorkspaceFS) ResolveReadPath(p string) (string, error) { return w.resolveRead(p) }
 
 func NewWorkspaceFS(workspaceDir string) *WorkspaceFS {
 	return NewScopedWorkspaceFS(workspaceDir, nil, "")
@@ -97,6 +105,13 @@ func (w *WorkspaceFS) resolveWrite(rel string) (string, error) {
 		abs := filepath.Clean(rel)
 		if isWithin(w.root, abs) || isWithin(w.outputRoot, abs) {
 			return abs, nil
+		}
+		if w.writeReadRoots {
+			for _, r := range w.readRoots {
+				if isWithin(r, abs) {
+					return abs, nil
+				}
+			}
 		}
 		return "", fmt.Errorf("write path outside workspace/output root: %s", rel)
 	}

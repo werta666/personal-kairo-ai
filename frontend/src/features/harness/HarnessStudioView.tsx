@@ -1,14 +1,122 @@
-import { useState } from 'react'
-import { Check, Sparkles, Power, Trash2, ShieldAlert } from 'lucide-react'
-import { api } from '../../lib/api'
+import { useMemo, useState } from 'react'
+import {
+  Check,
+  Sparkles,
+  Power,
+  Trash2,
+  ShieldAlert,
+  Pencil,
+  History,
+  RotateCcw,
+  ShieldCheck,
+  Save,
+  X,
+} from 'lucide-react'
+import { api, type HarnessPlugin } from '../../lib/api'
 import { useAppStore } from '../../store/useAppStore'
+import { SchemaRenderer } from './SchemaRenderer'
 
 export function HarnessStudioView() {
   const { plugins, refreshHarness, setActiveNav, askAI, pushToast } = useAppStore()
   const [promptInput, setPromptInput] = useState('')
+  const [editingPlugin, setEditingPlugin] = useState<HarnessPlugin | null>(null)
+  const [jsonText, setJsonText] = useState('')
+  const [quality, setQuality] = useState<{ score: number; warnings: string[]; errors: string[] } | null>(null)
+  const [historyVersions, setHistoryVersions] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
 
   const staging = plugins.filter((p) => p.status === 'staging')
   const installed = plugins.filter((p) => p.status !== 'staging')
+
+  const openEditor = async (p: HarnessPlugin) => {
+    setEditingPlugin(p)
+    const fullSpec = {
+      id: p.id,
+      name: p.name,
+      description: p.description,
+      icon: p.icon,
+      version: p.version,
+      sidebar_entry: p.sidebar_entry,
+      permissions: p.manifest?.permissions || [],
+      ui_schema: p.ui_schema || [],
+      actions: p.manifest?.actions || [],
+    }
+    const rawStr = JSON.stringify(fullSpec, null, 2)
+    setJsonText(rawStr)
+    const [rep, hist] = await Promise.all([
+      api.validateHarness(fullSpec).catch(() => null),
+      api.getHarnessHistory(p.id).catch(() => ({ versions: [] })),
+    ])
+    setQuality(rep)
+    setHistoryVersions(hist.versions || [])
+  }
+
+  const parsedPreview = useMemo<HarnessPlugin | null>(() => {
+    if (!editingPlugin) return null
+    try {
+      const obj = JSON.parse(jsonText)
+      return {
+        ...editingPlugin,
+        name: obj.name || editingPlugin.name,
+        description: obj.description || editingPlugin.description,
+        version: obj.version || editingPlugin.version,
+        ui_schema: Array.isArray(obj.ui_schema) ? obj.ui_schema : editingPlugin.ui_schema,
+      }
+    } catch {
+      return null
+    }
+  }, [editingPlugin, jsonText])
+
+  const runValidate = async () => {
+    try {
+      const obj = JSON.parse(jsonText)
+      const rep = await api.validateHarness(obj)
+      setQuality(rep)
+    } catch (err: any) {
+      setQuality({ score: 0, warnings: [], errors: [err?.message || 'JSON 格式错误'] })
+    }
+  }
+
+  const saveEdit = async () => {
+    if (!editingPlugin) return
+    setSaving(true)
+    try {
+      const obj = JSON.parse(jsonText)
+      const rep = await api.validateHarness(obj)
+      setQuality(rep)
+      if (rep.errors.length > 0) {
+        pushToast({ title: '质量校验未通过', body: rep.errors[0], kind: 'warning' })
+        return
+      }
+      const updated = await api.updateHarness(editingPlugin.id, obj)
+      await refreshHarness()
+      const hist = await api.getHarnessHistory(editingPlugin.id).catch(() => ({ versions: [] }))
+      setHistoryVersions(hist.versions || [])
+      setEditingPlugin(updated)
+      setJsonText(
+        JSON.stringify(
+          {
+            id: updated.id,
+            name: updated.name,
+            description: updated.description,
+            icon: updated.icon,
+            version: updated.version,
+            sidebar_entry: updated.sidebar_entry,
+            permissions: updated.manifest?.permissions || [],
+            ui_schema: updated.ui_schema || [],
+            actions: updated.manifest?.actions || [],
+          },
+          null,
+          2,
+        ),
+      )
+      pushToast({ title: '模块已迭代保存', body: `${updated.name} 已升级至 v${updated.version}`, kind: 'success' })
+    } catch (err: any) {
+      pushToast({ title: '保存失败', body: err?.message || '请检查 JSON', kind: 'warning' })
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const createQuickExpenseTemplate = async () => {
     await api.proposeHarness({
@@ -25,9 +133,9 @@ export function HarnessStudioView() {
           title: '报销汇总',
           collection: 'expenses',
           metrics: [
-            { label: '单据数量', agg: 'count' },
-            { label: '累计金额', agg: 'sum', field: 'amount' },
-            { label: '待报销', agg: 'count_where', field: 'status', equals: '待报销' },
+            { label: '单据数量', agg: 'count', tone: 'blue' },
+            { label: '累计金额', agg: 'sum', field: 'amount', tone: 'green' },
+            { label: '待报销', agg: 'count_where', field: 'status', equals: '待报销', tone: 'amber' },
           ],
         },
         {
@@ -60,12 +168,12 @@ export function HarnessStudioView() {
   }
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 p-7">
+    <div className="mx-auto max-w-6xl space-y-6 p-7">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="m-0 text-[26px] font-semibold tracking-tight">Harness 模块扩展中心</h1>
           <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
-            类似 DeepSeek Harness：让 AI 为自己新增独立功能入口与数据工具，经你审批后零重启热生效
+            支持质量评分校验、二次可视化编辑、AI 持续迭代与版本快照回滚，所有模块零重启热生效
           </p>
         </div>
         <button onClick={createQuickExpenseTemplate} className="apple-btn-secondary px-3.5 py-2 text-[12px]">
@@ -96,27 +204,144 @@ export function HarnessStudioView() {
         </button>
       </div>
 
+      {/* Split Live Editor + Preview for Secondary Editing & Iteration */}
+      {editingPlugin && (
+        <div className="apple-card overflow-hidden border-[var(--accent)]/40">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)] px-5 py-3">
+            <div className="flex items-center gap-2.5">
+              <Pencil className="h-4 w-4 text-[var(--accent)]" />
+              <span className="text-[14px] font-semibold">二次编辑与迭代：{editingPlugin.name}</span>
+              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] tabular-nums">
+                v{editingPlugin.version}
+              </span>
+              {quality && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                    quality.errors.length > 0
+                      ? 'bg-red-500/15 text-red-400'
+                      : quality.score >= 90
+                        ? 'bg-emerald-500/15 text-emerald-500'
+                        : 'bg-amber-500/15 text-amber-500'
+                  }`}
+                >
+                  <ShieldCheck className="h-3 w-3" /> 质量评分 {quality.score}/100
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {historyVersions.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <History className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  <select
+                    defaultValue=""
+                    onChange={async (e) => {
+                      const ver = e.target.value
+                      if (!ver) return
+                      const rolled = await api.rollbackHarness(editingPlugin.id, ver)
+                      await refreshHarness()
+                      await openEditor(rolled)
+                      pushToast({ title: '已回滚版本', body: `恢复至 v${ver}`, kind: 'success' })
+                    }}
+                    className="apple-input px-2 py-1 text-[11.5px]"
+                  >
+                    <option value="">历史快照回滚 ({historyVersions.length})</option>
+                    {historyVersions.map((v) => (
+                      <option key={v} value={v}>
+                        回滚至 v{v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <button
+                onClick={() => {
+                  askAI(
+                    `请使用 update_harness_plugin 对现有模块「${editingPlugin.id}」进行优化升级（保持 ID 不变）。当前配置如下：\n\`\`\`json\n${jsonText}\n\`\`\`\n我的优化需求：`,
+                  )
+                }}
+                className="apple-btn-secondary flex items-center gap-1 px-3 py-1.5 text-[12px] text-[var(--accent)]"
+              >
+                <Sparkles className="h-3.5 w-3.5" /> 让 AI 迭代
+              </button>
+              <button onClick={() => void runValidate()} className="apple-btn-secondary px-3 py-1.5 text-[12px]">
+                质量检查
+              </button>
+              <button onClick={() => void saveEdit()} disabled={saving} className="apple-btn-primary flex items-center gap-1 px-3.5 py-1.5 text-[12px]">
+                <Save className="h-3.5 w-3.5" /> {saving ? '保存中...' : '保存并升级版本'}
+              </button>
+              <button onClick={() => setEditingPlugin(null)} className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-black/5">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {quality && (quality.errors.length > 0 || quality.warnings.length > 0) && (
+            <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-5 py-2 text-[12px]">
+              {quality.errors.map((e, i) => (
+                <div key={i} className="text-red-400">错误：{e}</div>
+              ))}
+              {quality.warnings.map((w, i) => (
+                <div key={i} className="text-amber-500">提示：{w}</div>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2">
+            <div className="flex flex-col border-b border-[var(--border-hairline)] lg:border-b-0 lg:border-r">
+              <div className="border-b border-[var(--border-hairline)] px-4 py-2 text-[11px] text-[var(--text-secondary)]">
+                plugin.json 结构定义（支持修改字段、KPI、表单、表格列与权限）
+              </div>
+              <textarea
+                rows={18}
+                value={jsonText}
+                onChange={(e) => setJsonText(e.target.value)}
+                className="flex-1 resize-none bg-transparent p-4 font-mono text-[12px] leading-relaxed outline-none"
+              />
+            </div>
+
+            <div className="max-h-[460px] overflow-y-auto bg-[var(--bg-canvas)]">
+              <div className="border-b border-[var(--border-hairline)] px-4 py-2 text-[11px] text-[var(--text-secondary)]">
+                实时界面预览（Apple UI Schema）
+              </div>
+              {parsedPreview ? (
+                <SchemaRenderer plugin={parsedPreview} previewOnly />
+              ) : (
+                <div className="p-8 text-center text-[12px] text-red-400">JSON 语法有误，修正后实时预览</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Staging approvals */}
       {staging.length > 0 && (
         <div className="space-y-3">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-amber-600 dark:text-amber-400">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-amber-500">
             <ShieldAlert className="h-4 w-4" /> 待审批模块 ({staging.length})
           </div>
           {staging.map((p) => (
             <div key={p.id} className="apple-card flex flex-wrap items-center justify-between gap-4 border-amber-500/40 p-5">
               <div>
-                <div className="text-[15px] font-semibold">{p.name}</div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[15px] font-semibold">{p.name}</span>
+                  <span className="rounded bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] tabular-nums">v{p.version}</span>
+                </div>
                 <div className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{p.description}</div>
                 <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
                   <span className="rounded bg-[var(--bg-subtle)] px-2 py-0.5">ID: {p.id}</span>
                   {(p.manifest?.permissions || []).map((perm) => (
-                    <span key={perm} className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-600 dark:text-amber-400">
+                    <span key={perm} className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-500">
                       权限: {perm}
                     </span>
                   ))}
                 </div>
               </div>
               <div className="flex gap-2">
+                <button onClick={() => void openEditor(p)} className="apple-btn-secondary flex items-center gap-1 px-3 py-1.5 text-[12px]">
+                  <Pencil className="h-3.5 w-3.5" /> 检查 / 修改
+                </button>
                 <button
                   onClick={async () => {
                     await api.deleteHarness(p.id)
@@ -147,7 +372,7 @@ export function HarnessStudioView() {
         <h2 className="m-0 mb-3 text-[15px] font-semibold">已安装扩展模块 ({installed.length})</h2>
         <div className="divide-y divide-[var(--border-hairline)]">
           {installed.map((p) => (
-            <div key={p.id} className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+            <div key={p.id} className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
               <div>
                 <div className="flex items-center gap-2">
                   <button
@@ -156,10 +381,13 @@ export function HarnessStudioView() {
                   >
                     {p.name}
                   </button>
+                  <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] tabular-nums">
+                    v{p.version}
+                  </span>
                   <span
                     className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                       p.status === 'active'
-                        ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                        ? 'bg-emerald-500/12 text-emerald-500'
                         : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
                     }`}
                   >
@@ -169,6 +397,12 @@ export function HarnessStudioView() {
                 <div className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{p.description}</div>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  onClick={() => void openEditor(p)}
+                  className="apple-btn-secondary flex items-center gap-1 px-2.5 py-1.5 text-[12px]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> 二次编辑 / 版本
+                </button>
                 <button
                   onClick={async () => {
                     await api.toggleHarness(p.id, p.status !== 'active')

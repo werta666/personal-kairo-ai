@@ -201,3 +201,36 @@ body,
   background: rgba(142, 142, 147, 0.28);
   border-radius: 999px;
 }
+
+/* ---------- Reasoning slider motion (Codex-style) ---------- */
+@keyframes kairo-flow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+@keyframes kairo-shimmer {
+  0% { transform: translateX(-130%) skewX(-18deg); }
+  100% { transform: translateX(260%) skewX(-18deg); }
+}
+@keyframes kairo-twinkle {
+  0%, 100% { opacity: 0.15; transform: translateY(0) scale(0.55); }
+  50% { opacity: 1; transform: translateY(-2px) scale(1.15); }
+}
+@keyframes kairo-pop {
+  0% { transform: scale(0.82); opacity: 0.35; }
+  60% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes kairo-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 var(--glow, rgba(147, 51, 234, 0.35)); }
+  50% { box-shadow: 0 0 18px 2px var(--glow, rgba(147, 51, 234, 0.55)); }
+}
+.kairo-tip {
+  opacity: 0;
+  transform: translate(-50%, 4px);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.group:hover > .kairo-tip {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}

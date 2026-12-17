@@ -1,130 +1,231 @@
-import React from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react'
 
-export type EffortLevel = 'off' | 'low' | 'medium' | 'high'
-
-const LEVELS: { value: EffortLevel; label: string; en: string }[] = [
-  { value: 'off', label: '关闭', en: 'Off' },
-  { value: 'low', label: '低', en: 'Low' },
-  { value: 'medium', label: '中', en: 'Medium' },
-  { value: 'high', label: '高', en: 'High' },
-]
-
-const GRADIENTS: Record<EffortLevel, string> = {
-  off: 'linear-gradient(90deg, rgba(113,113,122,0.35) 0%, rgba(161,161,170,0.45) 100%)',
-  low: 'linear-gradient(90deg, rgba(59,130,246,0.45) 0%, rgba(56,189,248,0.85) 100%)',
-  medium: 'linear-gradient(90deg, rgba(79,70,229,0.5) 0%, rgba(139,92,246,0.92) 100%)',
-  high: 'linear-gradient(90deg, rgba(91,33,182,0.58) 0%, rgba(147,51,234,0.92) 55%, rgba(192,132,252,0.96) 100%)',
+export interface ReasoningTier {
+  label: string
+  value: string
 }
 
-const SPARKLES = [
-  { left: '12%', top: '34%', size: 3 },
-  { left: '24%', top: '65%', size: 2.5 },
-  { left: '36%', top: '28%', size: 3 },
-  { left: '48%', top: '56%', size: 3.5 },
-  { left: '58%', top: '26%', size: 2.5 },
-  { left: '68%', top: '68%', size: 3 },
-  { left: '78%', top: '38%', size: 3.5 },
-  { left: '86%', top: '60%', size: 2.5 },
+export const DEFAULT_REASONING_TIERS: ReasoningTier[] = [
+  { label: '低', value: 'low' },
+  { label: '中', value: 'medium' },
+  { label: '高', value: 'high' },
 ]
+
+// Palette stops based on normalized level intensity.
+const PALETTE = {
+  off: { stops: '#52525b, #71717a, #52525b', glow: 'rgba(161,161,170,0.0)', text: '#a1a1aa', speed: 0 },
+  low: { stops: '#2563eb, #38bdf8, #60a5fa, #2563eb', glow: 'rgba(56,189,248,0.45)', text: '#7dd3fc', speed: 4.2 },
+  medium: { stops: '#4338ca, #7c3aed, #a78bfa, #4338ca', glow: 'rgba(139,92,246,0.5)', text: '#a5b4fc', speed: 3 },
+  high: { stops: '#6d28d9, #a855f7, #e879f9, #c084fc, #6d28d9', glow: 'rgba(192,132,252,0.6)', text: '#d8b4fe', speed: 1.8 },
+}
+
+function themeForIndex(i: number, total: number) {
+  if (i <= 0 || total <= 1) return PALETTE.off
+  const pos = i / (total - 1)
+  if (pos <= 0.45) return PALETTE.low
+  if (pos <= 0.78) return PALETTE.medium
+  return PALETTE.high
+}
+
+// Fixed star field (percent positions) so stars do not jump between renders.
+const STARS = Array.from({ length: 16 }, (_, i) => ({
+  x: 4 + ((i * 37) % 92),
+  y: 22 + ((i * 53) % 58),
+  size: 1.5 + ((i * 7) % 3) * 0.7,
+  delay: ((i * 0.37) % 2.4).toFixed(2),
+}))
+
+const THUMB = 34 // px
 
 export function ReasoningSlider({
   value,
   onChange,
+  levels,
   compact = false,
 }: {
   value: string
-  onChange: (next: EffortLevel) => void
+  onChange: (next: string) => void
+  levels?: ReasoningTier[]
   compact?: boolean
 }) {
-  const current: EffortLevel =
-    value === 'off' || value === 'low' || value === 'medium' || value === 'high' ? value : 'medium'
-  const idx = LEVELS.findIndex((l) => l.value === current)
-  const pct = (idx / (LEVELS.length - 1)) * 100
-  const meta = LEVELS[idx]
+  const customTiers = (levels && levels.length > 0 ? levels : DEFAULT_REASONING_TIERS).filter(
+    (l) => l.value !== 'off',
+  )
+  const stops: ReasoningTier[] = [{ label: '关闭', value: 'off' }, ...(customTiers.length > 0 ? customTiers : DEFAULT_REASONING_TIERS)]
 
-  const handleTrackClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    const picked = Math.round(ratio * (LEVELS.length - 1))
-    onChange(LEVELS[picked].value)
+  let idx = stops.findIndex((s) => s.value === value || s.label === value)
+  if (idx < 0) {
+    idx = value && value !== 'off' ? Math.min(1, stops.length - 1) : 0
   }
+  const current = stops[idx].value
+
+  const trackRef = useRef<HTMLDivElement>(null)
+  const [dragPct, setDragPct] = useState<number | null>(null)
+  const [popKey, setPopKey] = useState(0)
+
+  const maxIdx = Math.max(1, stops.length - 1)
+  const snappedPct = (idx / maxIdx) * 100
+  const pct = dragPct ?? snappedPct
+  const liveIdx = Math.max(0, Math.min(maxIdx, Math.round((pct / 100) * maxIdx)))
+  const liveStop = stops[liveIdx]
+  const live = liveStop.value
+  const theme = themeForIndex(liveIdx, stops.length)
+
+  useEffect(() => {
+    setPopKey((k) => k + 1)
+  }, [live])
+
+  const pctFromClientX = (clientX: number) => {
+    const el = trackRef.current
+    if (!el) return pct
+    const rect = el.getBoundingClientRect()
+    const usable = Math.max(1, rect.width - THUMB)
+    return Math.max(0, Math.min(100, ((clientX - rect.left - THUMB / 2) / usable) * 100))
+  }
+
+  const commit = (p: number) => {
+    const picked = stops[Math.max(0, Math.min(maxIdx, Math.round((p / 100) * maxIdx)))].value
+    setDragPct(null)
+    if (picked !== current) onChange(picked)
+  }
+
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    setDragPct(pctFromClientX(e.clientX))
+  }
+  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (dragPct === null) return
+    setDragPct(pctFromClientX(e.clientX))
+  }
+  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    if (dragPct === null) return
+    commit(pctFromClientX(e.clientX))
+  }
+
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      onChange(stops[Math.min(maxIdx, idx + 1)].value)
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      onChange(stops[Math.max(0, idx - 1)].value)
+    }
+  }
+
+  const dragging = dragPct !== null
+  const ease = dragging ? 'none' : 'all 420ms cubic-bezier(0.34, 1.56, 0.64, 1)'
+  const h = compact ? 36 : 42
+  const fillWidth = `calc((100% - ${THUMB}px) * ${pct / 100} + ${THUMB}px)`
+  const thumbLeft = `calc((100% - ${THUMB}px) * ${pct / 100})`
 
   return (
     <div
-      className={`rounded-2xl border border-purple-500/25 bg-[var(--bg-surface)] ${
-        compact ? 'p-2.5' : 'p-3.5'
-      }`}
+      className={`rounded-2xl border bg-[var(--bg-surface)] transition-colors duration-500 ${compact ? 'p-2.5' : 'p-3.5'}`}
+      style={{ borderColor: live === 'off' ? 'var(--border-hairline)' : theme.glow }}
     >
       <div className="mb-2 flex items-center justify-between">
         <span className="text-[12.5px] font-medium text-[var(--text-primary)]">推理等级</span>
         <span
-          className={`text-[12px] font-semibold ${
-            current === 'high'
-              ? 'text-purple-400'
-              : current === 'medium'
-                ? 'text-indigo-400'
-                : current === 'low'
-                  ? 'text-sky-400'
-                  : 'text-[var(--text-secondary)]'
-          }`}
+          key={popKey}
+          className="text-[12px] font-semibold tabular-nums"
+          style={{ color: theme.text, animation: 'kairo-pop 360ms ease-out' }}
         >
-          {meta.en} · {meta.label}
+          {liveStop.label === liveStop.value ? liveStop.label : `${liveStop.label} · ${liveStop.value}`}
         </span>
       </div>
 
-      {/* Codex-inspired glowing track with subtle starlight dots + smooth white pill thumb */}
       <div
-        onClick={handleTrackClick}
-        className={`relative cursor-pointer overflow-hidden rounded-full border border-white/15 bg-black/25 select-none ${
-          compact ? 'h-8' : 'h-10'
-        }`}
+        ref={trackRef}
+        role="slider"
+        tabIndex={0}
+        aria-valuemin={0}
+        aria-valuemax={maxIdx}
+        aria-valuenow={idx}
+        aria-valuetext={stops[idx].label}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={() => setDragPct(null)}
+        onKeyDown={onKeyDown}
+        style={{ height: h }}
+        className="relative cursor-grab touch-none overflow-hidden rounded-full bg-black/30 shadow-[inset_0_1px_3px_rgba(0,0,0,0.45)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/50 active:cursor-grabbing"
       >
+        {/* Flowing gradient fill */}
         <div
+          className="absolute inset-y-0 left-0 overflow-hidden rounded-full"
           style={{
-            width: `${Math.max(16, pct)}%`,
-            background: GRADIENTS[current],
-            boxShadow: current === 'off' ? 'none' : '0 0 22px rgba(147, 51, 234, 0.45)',
+            width: fillWidth,
+            transition: ease,
+            background: `linear-gradient(90deg, ${theme.stops})`,
+            backgroundSize: '200% 100%',
+            animation: theme.speed ? `kairo-flow ${theme.speed}s linear infinite` : undefined,
+            boxShadow: live === 'off' ? 'none' : `0 0 22px ${theme.glow}`,
+            opacity: live === 'off' ? 0.55 : 1,
           }}
-          className="absolute inset-y-0 left-0 rounded-full transition-all duration-300 ease-out"
-        />
+        >
+          {/* Light sweep */}
+          {live !== 'off' && (
+            <span
+              className="pointer-events-none absolute inset-y-0 w-1/3"
+              style={{
+                background: 'linear-gradient(90deg, transparent, rgba(255,255,255,0.28), transparent)',
+                animation: `kairo-shimmer ${theme.speed + 0.8}s ease-in-out infinite`,
+              }}
+            />
+          )}
+        </div>
 
-        {/* Starlight particles */}
-        {current !== 'off' &&
-          SPARKLES.map((sp, i) => (
+        {/* Twinkling star field: bright inside the fill, dim outside */}
+        {STARS.map((s, i) => {
+          const inside = s.x <= pct * 0.92 + 4
+          const style: CSSProperties = {
+            left: `${s.x}%`,
+            top: `${s.y}%`,
+            width: s.size,
+            height: s.size,
+            animation:
+              live !== 'off' && inside
+                ? `kairo-twinkle ${Math.max(1.1, theme.speed * 0.7)}s ease-in-out ${s.delay}s infinite`
+                : undefined,
+            opacity: live === 'off' ? 0.08 : inside ? undefined : 0.12,
+          }
+          return (
             <span
               key={i}
-              style={{
-                left: sp.left,
-                top: sp.top,
-                width: sp.size,
-                height: sp.size,
-                opacity: i / SPARKLES.length <= idx / 3 ? 0.9 : 0.2,
-              }}
-              className="pointer-events-none absolute rounded-full bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)] transition-opacity duration-300"
+              style={style}
+              className="pointer-events-none absolute rounded-full bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)]"
             />
-          ))}
+          )
+        })}
 
-        {/* Rounded white thumb */}
+        {/* Thumb */}
         <div
-          style={{
-            left: `calc(${pct}% - ${pct === 0 ? 0 : pct === 100 ? (compact ? 28 : 36) : compact ? 14 : 18}px)`,
-          }}
-          className={`pointer-events-none absolute top-1 rounded-full bg-white shadow-[0_2px_10px_rgba(0,0,0,0.35)] transition-all duration-300 ease-out ${
-            compact ? 'h-6 w-7' : 'h-8 w-9'
-          }`}
+          className="pointer-events-none absolute rounded-full bg-white"
+          style={
+            {
+              left: thumbLeft,
+              top: 3,
+              width: THUMB,
+              height: h - 6,
+              transition: ease,
+              transform: dragging ? 'scale(1.08)' : 'scale(1)',
+              boxShadow: '0 2px 10px rgba(0,0,0,0.35)',
+              '--glow': theme.glow,
+              animation: live !== 'off' && !dragging ? 'kairo-breathe 2.4s ease-in-out infinite' : undefined,
+            } as CSSProperties
+          }
         />
       </div>
 
-      {/* Clickable 4-stop labels */}
       <div className="mt-1.5 flex justify-between px-1 text-[10.5px] text-[var(--text-secondary)]">
-        {LEVELS.map((l) => (
+        {stops.map((l, i) => (
           <button
-            key={l.value}
+            key={`${l.value}-${i}`}
             type="button"
             onClick={() => onChange(l.value)}
-            className={`transition hover:text-[var(--text-primary)] ${
-              l.value === current ? 'font-semibold text-[var(--text-primary)]' : ''
-            }`}
+            className="max-w-[68px] truncate transition hover:text-[var(--text-primary)]"
+            style={i === liveIdx ? { color: themeForIndex(i, stops.length).text, fontWeight: 600 } : undefined}
           >
             {l.label}
           </button>

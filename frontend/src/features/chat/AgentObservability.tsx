@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   Activity,
   ChevronDown,
@@ -12,22 +12,55 @@ import {
 } from 'lucide-react'
 import type { ChatTelemetry, SessionTelemetrySummary } from '../../lib/api'
 
+export type ObsTab = 'all' | 'trace' | 'trend'
+
 interface BarProps {
+  items: ChatTelemetry[]
   summary: SessionTelemetrySummary | null
   streaming: boolean
   liveStatus: string
-  expanded: boolean
-  onToggle: () => void
+  modelLabel: string
+  openTab: ObsTab | null
+  onOpen: (tab: ObsTab) => void
 }
 
-export function AgentTelemetryBar({ summary, streaming, liveStatus, expanded, onToggle }: BarProps) {
+type TipRow = { label: string; value: ReactNode }
+
+// Hover card above a bar segment (pure CSS hover via .group > .kairo-tip).
+function HoverTip({ rows, footer }: { rows: TipRow[]; footer: string }) {
+  return (
+    <div className="kairo-tip absolute bottom-full left-1/2 z-40 mb-2.5 w-64 rounded-2xl border border-white/10 bg-[#1c1c1f]/95 p-3.5 text-left shadow-[0_18px_48px_rgba(0,0,0,0.5)] backdrop-blur-md">
+      <div className="space-y-2">
+        {rows.map((r) => (
+          <div key={r.label} className="flex items-center justify-between gap-3 text-[12px]">
+            <span className="text-zinc-400">{r.label}</span>
+            <span className="font-semibold text-zinc-100 tabular-nums">{r.value}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mt-2.5 border-t border-white/10 pt-2 text-right text-[11px] text-zinc-500">{footer}</div>
+    </div>
+  )
+}
+
+export function AgentTelemetryBar({ items, summary, streaming, liveStatus, modelLabel, openTab, onOpen }: BarProps) {
   const rounds = summary?.rounds ?? 0
   const steps = summary?.total_steps ?? 0
   const tokPerSec = summary?.avg_tok_per_sec ?? 0
   const totalTokens = summary?.total_tokens ?? 0
+  const promptTokens = summary?.prompt_tokens ?? 0
+  const cachedTokens = summary?.cached_tokens ?? 0
+  const newPromptTokens = Math.max(0, promptTokens - cachedTokens)
+  const outputTokens = Math.max(0, totalTokens - promptTokens)
   const cacheRate = summary?.cache_hit_rate ?? 0
+  const ctxWindow = summary?.context_window || 128000
+  const ctxUsed = summary?.context_used ?? 0
   const ctxPct = Math.min(100, summary?.context_percent ?? 0)
-  const hasErrors = (summary?.error_count ?? 0) > 0
+  const errorCount = summary?.error_count ?? 0
+  const hasErrors = errorCount > 0
+
+  const latest = items[items.length - 1]
+  const avgTTFT = items.length ? items.reduce((a, r) => a + r.ttft_ms, 0) / items.length : 0
 
   const radius = 6.5
   const circumference = 2 * Math.PI * radius
@@ -37,76 +70,102 @@ export function AgentTelemetryBar({ summary, streaming, liveStatus, expanded, on
     ? liveStatus.startsWith('tool:')
       ? `调用 ${liveStatus.slice(5)}`
       : liveStatus === 'streaming'
-        ? '输出中'
+        ? '生成中'
         : '推理中'
     : hasErrors
       ? '有异常'
       : '就绪'
 
+  const seg = (tab: ObsTab) =>
+    `group relative flex items-center gap-1.5 rounded-lg px-2.5 py-1 transition hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.07] ${
+      openTab === tab ? 'bg-black/[0.06] text-[var(--text-primary)] dark:bg-white/[0.09]' : ''
+    }`
+
   return (
     <div className="flex justify-center border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-1.5 select-none">
-      <button
-        type="button"
-        onClick={onToggle}
-        title="点击展开或收起 Agent 运行洞察面板"
-        className="flex flex-wrap items-center gap-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-secondary)] shadow-2xs transition hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)] tabular-nums"
-      >
-        <span className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+      <div className="flex flex-wrap items-center gap-1 text-[11.5px] text-[var(--text-secondary)] tabular-nums">
+        {/* Status */}
+        <button type="button" onClick={() => onOpen('all')} className={seg('all')}>
           <span
             className={`h-2 w-2 rounded-full ${
               streaming ? 'animate-pulse bg-[var(--accent)]' : hasErrors ? 'bg-amber-500' : 'bg-emerald-500'
             }`}
           />
-          {statusText}
-        </span>
+          <span className="font-medium text-[var(--text-primary)]">{statusText}</span>
+          <HoverTip
+            footer="点击查看核心全景"
+            rows={[
+              { label: '运行状态', value: statusText },
+              { label: '当前模型', value: modelLabel },
+              { label: '计量来源', value: latest ? (latest.usage_source === 'provider' ? '精确计量' : '本地估算') : '—' },
+              { label: '异常次数', value: errorCount },
+            ]}
+          />
+        </button>
 
-        <span className="h-3 w-[1px] bg-[var(--border-hairline)]" />
-
-        <span className="flex items-center gap-1.5">
+        {/* Rounds / steps / speed */}
+        <button type="button" onClick={() => onOpen('trace')} className={seg('trace')}>
           <Clock className="h-3 w-3 opacity-75" />
           <span>
-            {rounds} 轮 {steps} 步
+            {rounds} 轮 {steps} 步{tokPerSec > 0 ? ` · ${tokPerSec.toFixed(0)} tok/s` : ''}
           </span>
-          {tokPerSec > 0 && <span>· {tokPerSec.toFixed(0)} tok/s</span>}
-        </span>
+          <HoverTip
+            footer="点击查看运作轨迹"
+            rows={[
+              { label: '对话轮次', value: `${rounds} 轮` },
+              { label: '工具步数', value: `${steps} 步` },
+              { label: '平均生成速度', value: `${tokPerSec.toFixed(0)} tok/s` },
+              { label: '平均首字延迟', value: `${(avgTTFT / 1000).toFixed(2)}s` },
+              { label: '最近一轮耗时', value: latest ? `${(latest.duration_ms / 1000).toFixed(2)}s` : '—' },
+            ]}
+          />
+        </button>
 
-        <span className="h-3 w-[1px] bg-[var(--border-hairline)]" />
-
-        <span className="flex items-center gap-1.5">
+        {/* Tokens & cache */}
+        <button type="button" onClick={() => onOpen('trace')} className={seg('trace')}>
           <Database className="h-3 w-3 opacity-75" />
-          <span>{formatTokens(totalTokens)} tok</span>
-          <span>· 缓存 {cacheRate.toFixed(0)}%</span>
-        </span>
+          <span>
+            {formatTokens(totalTokens)} · 缓存 {cacheRate.toFixed(0)}%
+          </span>
+          <HoverTip
+            footer="点击查看实时请求"
+            rows={[
+              { label: 'Token 用量', value: `${formatTokens(totalTokens)} tok` },
+              { label: '缓存命中', value: `${cacheRate.toFixed(0)}%` },
+              { label: '缓存读写', value: `读缓存 ${formatTokens(cachedTokens)} · 新增 ${formatTokens(newPromptTokens)}` },
+              { label: '输入 / 输出', value: `${formatTokens(promptTokens)} / ${formatTokens(outputTokens)}` },
+            ]}
+          />
+        </button>
 
-        <span className="h-3 w-[1px] bg-[var(--border-hairline)]" />
-
-        <span className="flex items-center gap-1.5">
-          <svg width="16" height="16" viewBox="0 0 18 18" className="-rotate-90">
+        {/* Context window ring */}
+        <button type="button" onClick={() => onOpen('trend')} className={seg('trend')}>
+          <svg width="15" height="15" viewBox="0 0 18 18" className="-rotate-90">
+            <circle cx="9" cy="9" r={radius} fill="none" stroke="var(--border-hairline)" strokeWidth="2.4" />
             <circle
               cx="9"
               cy="9"
               r={radius}
               fill="none"
-              stroke="var(--border-hairline)"
-              strokeWidth="2.2"
-            />
-            <circle
-              cx="9"
-              cy="9"
-              r={radius}
-              fill="none"
-              stroke={ctxPct > 80 ? '#f59e0b' : 'var(--accent)'}
-              strokeWidth="2.2"
+              stroke={ctxPct > 78 ? '#f59e0b' : 'var(--accent)'}
+              strokeWidth="2.4"
               strokeDasharray={circumference}
               strokeDashoffset={dashOffset}
               strokeLinecap="round"
+              style={{ transition: 'stroke-dashoffset 600ms ease' }}
             />
           </svg>
-          <span>{ctxPct.toFixed(1)}%</span>
-        </span>
-
-        <span className="text-[10.5px] text-[var(--accent)]">{expanded ? '收起洞察' : '运作洞察'}</span>
-      </button>
+          <span>{ctxPct.toFixed(ctxPct < 10 ? 1 : 0)}%</span>
+          <HoverTip
+            footer="点击查看当前会话"
+            rows={[
+              { label: '已用 / 上限', value: `${formatTokens(ctxUsed)} / ${formatTokens(ctxWindow)}` },
+              { label: '剩余空间', value: formatTokens(Math.max(0, ctxWindow - ctxUsed)) },
+              { label: '距压缩阈值 (78%)', value: formatTokens(Math.max(0, Math.round(ctxWindow * 0.78) - ctxUsed)) },
+            ]}
+          />
+        </button>
+      </div>
     </div>
   )
 }
@@ -115,14 +174,16 @@ export function AgentObservabilityPanel({
   items,
   summary,
   streaming,
+  initialTab = 'all',
   onClose,
 }: {
   items: ChatTelemetry[]
   summary: SessionTelemetrySummary | null
   streaming: boolean
+  initialTab?: ObsTab
   onClose: () => void
 }) {
-  const [tab, setTab] = useState<'all' | 'trace' | 'trend'>('all')
+  const [tab, setTab] = useState<ObsTab>(initialTab)
   const [expandedRound, setExpandedRound] = useState<number | null>(null)
 
   const latest = items[items.length - 1]

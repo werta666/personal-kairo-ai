@@ -10,13 +10,20 @@ export interface AppSettings {
   workspace_dir: string
 }
 
+export interface ReasoningLevel {
+  label: string
+  value: string
+}
+
 export interface LLMModelConfig {
   id: string
   name: string
   enabled: boolean
   supports_vision: boolean
   supports_reasoning: boolean
-  reasoning_effort: 'off' | 'low' | 'medium' | 'high'
+  reasoning_effort: string
+  reasoning_param?: string
+  reasoning_levels?: ReasoningLevel[]
   max_tokens: number
   context_window: number
 }
@@ -36,6 +43,20 @@ export interface LLMProvider {
 export interface ChatImageInput {
   name?: string
   data_url: string
+}
+
+export interface ChatAttachment {
+  doc_id?: string
+  path?: string
+  title?: string
+}
+
+export interface SessionSearchHit {
+  session_id: string
+  title: string
+  group_name: string
+  match_kind?: 'title' | 'message'
+  snippet: string
 }
 
 export interface DocumentItem {
@@ -276,6 +297,9 @@ export interface StreamChatEvent {
   tool?: string
   duration_ms?: number
   summary?: string
+  artifact_kind?: 'plugin' | 'skill'
+  artifact_id?: string
+  artifact_name?: string
   telemetry?: ChatTelemetry
   session_summary?: SessionTelemetrySummary
 }
@@ -392,6 +416,15 @@ export const api = {
 
   listSkills: () => req<SkillStatusView[]>('/skills'),
   saveSkill: (sk: Skill) => req<Skill>('/skills', { method: 'POST', body: JSON.stringify(sk) }),
+  importLocalSkillDir: (path: string) =>
+    req<Skill>('/skills/import-local', { method: 'POST', body: JSON.stringify({ path }) }),
+  importSkillFile: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<Skill>('/skills/import-file', { method: 'POST', body: fd })
+  },
+  installSkillFromURL: (url: string) =>
+    req<Skill>('/skills/install-url', { method: 'POST', body: JSON.stringify({ url }) }),
   deleteSkill: (id: string) => req<{ ok: boolean }>(`/skills/${id}`, { method: 'DELETE' }),
   assignSlotDoc: (skillID: string, slotKey: string, docID: string) =>
     req<SkillStatusView>(`/skills/${skillID}/slots/${slotKey}`, { method: 'POST', body: JSON.stringify({ doc_id: docID }) }),
@@ -411,6 +444,16 @@ export const api = {
   listHarness: () => req<HarnessPlugin[]>('/harness/registry'),
   proposeHarness: (spec: unknown) => req<HarnessPlugin>('/harness/propose', { method: 'POST', body: JSON.stringify(spec) }),
   approveHarness: (id: string) => req<HarnessPlugin>(`/harness/plugins/${id}/approve`, { method: 'POST' }),
+  updateHarness: (id: string, spec: unknown) =>
+    req<HarnessPlugin>(`/harness/plugins/${id}`, { method: 'PUT', body: JSON.stringify(spec) }),
+  validateHarness: (spec: unknown) =>
+    req<{ score: number; warnings: string[]; errors: string[] }>('/harness/validate', {
+      method: 'POST',
+      body: JSON.stringify(spec),
+    }),
+  getHarnessHistory: (id: string) => req<{ versions: string[] }>(`/harness/plugins/${id}/history`),
+  rollbackHarness: (id: string, version: string) =>
+    req<HarnessPlugin>(`/harness/plugins/${id}/rollback`, { method: 'POST', body: JSON.stringify({ version }) }),
   toggleHarness: (id: string, enabled: boolean) =>
     req<HarnessPlugin>(`/harness/plugins/${id}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
   deleteHarness: (id: string) => req<{ ok: boolean }>(`/harness/plugins/${id}`, { method: 'DELETE' }),
@@ -432,6 +475,10 @@ export const api = {
   deleteWorkspace: (id: string) => req<{ ok: boolean }>(`/workspaces/${id}`, { method: 'DELETE' }),
 
   listChatSessions: () => req<ChatSession[]>('/chat/sessions'),
+  searchChatSessions: (q: string) =>
+    req<SessionSearchHit[]>(`/chat/sessions/search?q=${encodeURIComponent(q)}`),
+  deleteChatGroup: (name: string) =>
+    req<{ ok: boolean; deleted_sessions: number }>(`/chat/groups/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   createChatSession: (title = '新会话', group_name = '默认分组', workspace_id = 'default') =>
     req<ChatSession>('/chat/sessions', { method: 'POST', body: JSON.stringify({ title, group_name, workspace_id }) }),
   updateChatSession: (
@@ -451,7 +498,10 @@ export const api = {
       provider_id?: string
       model_id?: string
       reasoning_effort?: string
+      mode?: string
+      permission?: string
       images?: ChatImageInput[]
+      attachments?: ChatAttachment[]
     },
     onEvent: (ev: StreamChatEvent) => void,
   ) => {

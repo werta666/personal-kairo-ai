@@ -20,9 +20,16 @@ import {
   Image as ImageIcon,
   X,
   Copy,
+  FileText,
+  Paperclip,
+  Shield,
+  ShieldAlert,
+  Puzzle,
+  Wand2,
 } from 'lucide-react'
 import {
   api,
+  type ChatAttachment,
   type ChatImageInput,
   type ChatMessage,
   type ChatTelemetry,
@@ -30,14 +37,34 @@ import {
 } from '../../lib/api'
 import { useAppStore } from '../../store/useAppStore'
 import { ReasoningSlider } from '../../components/ReasoningSlider'
-import { AgentObservabilityPanel, AgentTelemetryBar } from './AgentObservability'
+import { AgentObservabilityPanel, AgentTelemetryBar, type ObsTab } from './AgentObservability'
 
-type ChatMode = 'standard' | 'vault' | 'harness'
+type ChatMode = 'standard' | 'retrieval' | 'create'
+type PermissionMode = 'read_only' | 'workspace' | 'full'
+
+interface ChatArtifact {
+  kind: 'plugin' | 'skill'
+  id: string
+  name: string
+  approved?: boolean
+}
 
 const MODE_LABELS: Record<ChatMode, string> = {
   standard: '标准模式',
-  vault: '记忆与资料检索',
-  harness: '模块扩展模式',
+  retrieval: '记忆与资料检索',
+  create: '创造模式',
+}
+
+const MODE_HINTS: Record<ChatMode, string> = {
+  standard: '通用问答、日程、资料读取与报表导出',
+  retrieval: '优先检索 library/ 与 Obsidian 双链记忆并附出处',
+  create: '直接对话构建 Harness 模块插件与 Skill 技能',
+}
+
+const PERMISSION_META: Record<PermissionMode, { label: string; desc: string }> = {
+  read_only: { label: '仅可查看', desc: '只读文档，禁止写入文件或执行脚本' },
+  workspace: { label: '工作区内修改', desc: '允许写入产出区与记忆库，禁止改原读取目录' },
+  full: { label: '完全权限', desc: '允许修改挂载目录并运行插件本地脚本' },
 }
 
 const WARM_QUOTES = [
@@ -71,6 +98,7 @@ export function ChatHomeView() {
     events,
     skills,
     outputs,
+    documents,
     inspectorOpen,
     setInspectorOpen,
     chatDraftPrompt,
@@ -89,14 +117,25 @@ export function ChatHomeView() {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [telemetryItems, setTelemetryItems] = useState<ChatTelemetry[]>([])
   const [telemetrySummary, setTelemetrySummary] = useState<SessionTelemetrySummary | null>(null)
-  const [obsOpen, setObsOpen] = useState(false)
+  const [obsTab, setObsTab] = useState<ObsTab | null>(null)
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false)
+  const [modeDropdownOpen, setModeDropdownOpen] = useState(false)
+  const [permDropdownOpen, setPermDropdownOpen] = useState(false)
+  const [docPickerOpen, setDocPickerOpen] = useState(false)
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false)
+  const wsRef = useRef<HTMLDivElement>(null)
+  const modeRef = useRef<HTMLDivElement>(null)
+  const permRef = useRef<HTMLDivElement>(null)
+  const docPickerRef = useRef<HTMLDivElement>(null)
+  const modelRef = useRef<HTMLDivElement>(null)
   const [quoteIdx, setQuoteIdx] = useState(() => Math.floor(Math.random() * WARM_QUOTES.length))
 
   const [input, setInput] = useState('')
   const [images, setImages] = useState<ChatImageInput[]>([])
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([])
+  const [msgArtifacts, setMsgArtifacts] = useState<Record<number, ChatArtifact[]>>({})
   const [mode, setMode] = useState<ChatMode>('standard')
+  const [permission, setPermission] = useState<PermissionMode>('workspace')
   const [streaming, setStreaming] = useState(false)
   const [liveStatus, setLiveStatus] = useState('idle')
   const [activeTools, setActiveTools] = useState<{ name: string; done?: boolean; duration?: number }[]>([])
@@ -146,6 +185,34 @@ export function ChatHomeView() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, streaming, activeTools])
 
+  // Close popovers when clicking anywhere outside them, or pressing Escape.
+  useEffect(() => {
+    if (!wsDropdownOpen && !modelPopoverOpen && !modeDropdownOpen && !permDropdownOpen && !docPickerOpen) return
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node
+      if (wsDropdownOpen && wsRef.current && !wsRef.current.contains(t)) setWsDropdownOpen(false)
+      if (modeDropdownOpen && modeRef.current && !modeRef.current.contains(t)) setModeDropdownOpen(false)
+      if (permDropdownOpen && permRef.current && !permRef.current.contains(t)) setPermDropdownOpen(false)
+      if (docPickerOpen && docPickerRef.current && !docPickerRef.current.contains(t)) setDocPickerOpen(false)
+      if (modelPopoverOpen && modelRef.current && !modelRef.current.contains(t)) setModelPopoverOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setWsDropdownOpen(false)
+        setModeDropdownOpen(false)
+        setPermDropdownOpen(false)
+        setDocPickerOpen(false)
+        setModelPopoverOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [wsDropdownOpen, modelPopoverOpen, modeDropdownOpen, permDropdownOpen, docPickerOpen])
+
   const sendMessage = async (textOverride?: string) => {
     const raw = (textOverride ?? input).trim()
     if (!raw || streaming) return
@@ -159,29 +226,29 @@ export function ChatHomeView() {
       await refreshChatSessions()
     }
 
-    const finalPrompt =
-      mode === 'vault'
-        ? `[优先检索资料库与记忆库] ${raw}`
-        : mode === 'harness'
-          ? `[如需新增功能入口，请使用 propose_harness_plugin 或 create_or_update_skill] ${raw}`
-          : raw
-
     const attachedImages = [...images]
+    const attachedDocs = [...attachments]
     setInput('')
     setImages([])
+    setAttachments([])
     setStreaming(true)
     setLiveStatus('thinking')
     setActiveTools([])
 
+    const attachNotes: string[] = []
+    if (attachedDocs.length > 0) attachNotes.push(`[附加文档: ${attachedDocs.map((a) => a.title || a.path || a.doc_id).join(', ')}]`)
+    if (attachedImages.length > 0) attachNotes.push(`[附带 ${attachedImages.length} 张图片]`)
+
+    const assistantMsgID = Date.now() + 1
     const tempUser: ChatMessage = {
       id: Date.now(),
       session_id: sid,
       role: 'user',
-      content: raw + (attachedImages.length > 0 ? `\n[附带 ${attachedImages.length} 张图片]` : ''),
+      content: raw + (attachNotes.length > 0 ? '\n' + attachNotes.join(' ') : ''),
       created_at: new Date().toISOString(),
     }
     const tempAssistant: ChatMessage = {
-      id: Date.now() + 1,
+      id: assistantMsgID,
       session_id: sid,
       role: 'assistant',
       content: '',
@@ -192,13 +259,16 @@ export function ChatHomeView() {
     try {
       await api.streamChat(
         sid,
-        finalPrompt,
+        raw,
         {
           workspace_id: activeWorkspaceID || 'default',
           provider_id: currentModel.prov?.id || activeProviderID,
           model_id: currentModel.mod?.id || activeModelID,
           reasoning_effort: activeEffort,
+          mode,
+          permission,
           images: attachedImages,
+          attachments: attachedDocs,
         },
         (ev) => {
           if (ev.type === 'status' && ev.content) {
@@ -214,6 +284,18 @@ export function ChatHomeView() {
               copy[realIdx] = { ...copy[realIdx], done: true, duration: ev.duration_ms }
               return copy
             })
+          } else if (ev.type === 'artifact' && ev.artifact_id && ev.artifact_kind) {
+            setMsgArtifacts((prev) => ({
+              ...prev,
+              [assistantMsgID]: [
+                ...(prev[assistantMsgID] || []),
+                {
+                  kind: ev.artifact_kind!,
+                  id: ev.artifact_id!,
+                  name: ev.artifact_name || ev.artifact_id!,
+                },
+              ],
+            }))
           } else if (ev.type === 'delta' && ev.content) {
             setMessages((prev) => {
               const copy = [...prev]
@@ -254,11 +336,14 @@ export function ChatHomeView() {
   const handleAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || [])
     if (files.length === 0) return
+    const uploaded: ChatAttachment[] = []
     for (const f of files) {
-      await api.uploadFile(f, { folder: 'library' })
+      const doc = await api.uploadFile(f, { folder: 'library' })
+      uploaded.push({ doc_id: doc.id, path: doc.rel_path, title: doc.title })
     }
+    setAttachments((prev) => [...prev, ...uploaded])
     await Promise.all([refreshVault(), refreshSkills()])
-    pushToast({ title: '已归档至资料库', body: `已入库 ${files.length} 个文件并检查 Skill 槽位`, kind: 'success' })
+    pushToast({ title: '已归档并附加到对话', body: `已转为 Markdown 上下文准备就绪（${files.length} 个文件）`, kind: 'success' })
     e.target.value = ''
   }
 
@@ -271,21 +356,22 @@ export function ChatHomeView() {
     e.target.value = ''
   }
 
-  const cycleMode = () => {
-    const order: ChatMode[] = ['standard', 'vault', 'harness']
-    setMode(order[(order.indexOf(mode) + 1) % order.length])
-  }
-
   const nextQuote = () => {
     setQuoteIdx((prev) => (prev + 1 + Math.floor(Math.random() * (WARM_QUOTES.length - 1))) % WARM_QUOTES.length)
   }
 
   const modelLabel = currentModel.mod?.id || activeModelID || 'deepseek-v4-flash'
+  const activeEffortLabel = useMemo(() => {
+    if (activeEffort === 'off') return ''
+    const custom = currentModel.mod?.reasoning_levels?.find((l) => l.value === activeEffort || l.label === activeEffort)
+    if (custom) return custom.label || custom.value
+    return activeEffort === 'low' ? '低' : activeEffort === 'high' ? '高' : activeEffort === 'medium' ? '中' : activeEffort
+  }, [activeEffort, currentModel.mod])
   const isEmpty = messages.length === 0
 
   const workspaceModeSelectors = (
     <div className="relative mb-2.5 flex items-center gap-4 px-1 text-[12.5px] text-[var(--text-secondary)]">
-      <div className="relative">
+      <div ref={wsRef} className="relative">
         <button
           type="button"
           onClick={() => setWsDropdownOpen(!wsDropdownOpen)}
@@ -334,20 +420,52 @@ export function ChatHomeView() {
         )}
       </div>
 
-      <button
-        type="button"
-        onClick={cycleMode}
-        className="flex items-center gap-1.5 transition hover:text-[var(--text-primary)]"
-      >
-        <Sparkles className="h-3.5 w-3.5" />
-        <span>{MODE_LABELS[mode]}</span>
-        <ChevronDown className="h-3 w-3 opacity-60" />
-      </button>
+      <div ref={modeRef} className="relative">
+        <button
+          type="button"
+          onClick={() => setModeDropdownOpen(!modeDropdownOpen)}
+          className={`flex items-center gap-1.5 transition hover:text-[var(--text-primary)] ${
+            mode === 'create' ? 'font-medium text-[var(--accent)]' : ''
+          }`}
+        >
+          {mode === 'create' ? <Wand2 className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
+          <span>{MODE_LABELS[mode]}</span>
+          <ChevronDown className="h-3 w-3 opacity-60" />
+        </button>
+
+        {modeDropdownOpen && (
+          <div className="absolute bottom-7 left-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
+            {(['standard', 'retrieval', 'create'] as ChatMode[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => {
+                  setMode(m)
+                  setModeDropdownOpen(false)
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--bg-subtle)]"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-[var(--text-primary)]">{MODE_LABELS[m]}</div>
+                  <div className="truncate text-[10.5px] text-[var(--text-secondary)]">{MODE_HINTS[m]}</div>
+                </div>
+                {mode === m && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {mode === 'create' && (
+        <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+          对话直出插件 & Skill
+        </span>
+      )}
     </div>
   )
 
   const composerBlock = (
-    <div className="w-full max-w-[700px]">
+    <div className="w-full max-w-[600px]">
       {workspaceModeSelectors}
 
       <form
@@ -355,19 +473,35 @@ export function ChatHomeView() {
           e.preventDefault()
           void sendMessage()
         }}
-        className="apple-composer px-4 pb-3 pt-3.5"
+        className="apple-composer px-3.5 pb-2 pt-2.5"
       >
-        {images.length > 0 && (
-          <div className="mb-2.5 flex flex-wrap gap-2">
+        {(images.length > 0 || attachments.length > 0) && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {attachments.map((att, i) => (
+              <span
+                key={`${att.doc_id || att.path}-${i}`}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
+              >
+                <FileText className="h-3 w-3 text-[var(--accent)]" />
+                <span className="max-w-[140px] truncate">{att.title || att.path || att.doc_id}</span>
+                <button
+                  type="button"
+                  onClick={() => setAttachments(attachments.filter((_, idx) => idx !== i))}
+                  className="rounded p-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
             {images.map((img, i) => (
-              <div key={i} className="group relative h-14 w-14 overflow-hidden rounded-lg border border-[var(--border-hairline)]">
+              <div key={i} className="group relative h-11 w-11 overflow-hidden rounded-lg border border-[var(--border-hairline)]">
                 <img src={img.data_url} alt={img.name || 'image'} className="h-full w-full object-cover" />
                 <button
                   type="button"
                   onClick={() => setImages(images.filter((_, idx) => idx !== i))}
                   className="absolute right-0.5 top-0.5 rounded-full bg-black/65 p-0.5 text-white opacity-0 transition group-hover:opacity-100"
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-2.5 w-2.5" />
                 </button>
               </div>
             ))}
@@ -375,7 +509,7 @@ export function ChatHomeView() {
         )}
 
         <textarea
-          rows={isEmpty ? 3 : 2}
+          rows={isEmpty ? 2 : 1}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -384,21 +518,65 @@ export function ChatHomeView() {
               void sendMessage()
             }
           }}
-          placeholder="描述你想处理的任务，/ 调用 Skill，@ 检索资料或记忆..."
-          className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+          placeholder={
+            mode === 'create'
+              ? '描述你想让 Kairo 创造的功能模块或自动化 Skill...'
+              : '描述你想处理的任务，支持表格/Office 文档、/ Skill 或 @ 资料...'
+          }
+          className="w-full resize-none bg-transparent text-[13.5px] leading-snug text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
 
-        <div className="mt-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
             <input ref={fileRef} type="file" multiple className="hidden" onChange={handleAttach} />
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
-              title="归档文件并匹配 Skill"
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+              title="上传文件（自动入库并转 Markdown 分析，支持 docx/xlsx/pptx/csv/pdf/md）"
+              className="flex h-6.5 w-6.5 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
+
+            <div ref={docPickerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setDocPickerOpen(!docPickerOpen)}
+                title="引用资料库已有文档 / Office 表格"
+                className="flex h-6.5 w-6.5 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+              </button>
+              {docPickerOpen && (
+                <div className="absolute bottom-9 left-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
+                  <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)]">引用资料库文档（自动转 Markdown）</div>
+                  <div className="max-h-48 space-y-0.5 overflow-y-auto">
+                    {documents.slice(0, 20).map((doc) => {
+                      const picked = attachments.some((a) => a.doc_id === doc.id)
+                      return (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          onClick={() => {
+                            if (!picked) {
+                              setAttachments((prev) => [...prev, { doc_id: doc.id, path: doc.rel_path, title: doc.title }])
+                            }
+                            setDocPickerOpen(false)
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <span className="truncate text-[var(--text-primary)]">{doc.title}</span>
+                          {picked && <Check className="h-3 w-3 shrink-0 text-[var(--accent)]" />}
+                        </button>
+                      )
+                    })}
+                    {documents.length === 0 && (
+                      <div className="px-2 py-3 text-center text-[11px] text-[var(--text-secondary)]">暂无文档，可点左侧 + 上传</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {currentModel.mod?.supports_vision && (
               <>
@@ -407,33 +585,85 @@ export function ChatHomeView() {
                   type="button"
                   onClick={() => imgRef.current?.click()}
                   title="上传图片（当前模型支持识图）"
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
+                  className="flex h-6.5 w-6.5 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
                 >
                   <ImageIcon className="h-3.5 w-3.5" />
                 </button>
               </>
             )}
 
-            <button
-              type="button"
-              onClick={() => setWorkspaceModalOpen(true)}
-              className="flex items-center gap-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
-              工作区内协作
-            </button>
+            {/* Figure-5 Execution Permission Mode Selector */}
+            <div ref={permRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setPermDropdownOpen(!permDropdownOpen)}
+                className={`flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] transition hover:bg-black/[0.05] dark:hover:bg-white/[0.08] ${
+                  permission === 'full'
+                    ? 'text-amber-400'
+                    : permission === 'read_only'
+                      ? 'text-[var(--text-secondary)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {permission === 'full' ? (
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                ) : permission === 'read_only' ? (
+                  <ShieldCheck className="h-3.5 w-3.5 opacity-80" />
+                ) : (
+                  <Shield className="h-3.5 w-3.5 opacity-80" />
+                )}
+                <span>{PERMISSION_META[permission].label}</span>
+              </button>
+
+              {permDropdownOpen && (
+                <div className="absolute bottom-9 left-0 z-30 w-56 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 p-1.5 shadow-[var(--shadow-float)] backdrop-blur-md">
+                  {(['read_only', 'workspace', 'full'] as PermissionMode[]).map((pKey) => {
+                    const meta = PERMISSION_META[pKey]
+                    const selected = permission === pKey
+                    return (
+                      <button
+                        key={pKey}
+                        type="button"
+                        onClick={() => {
+                          setPermission(pKey)
+                          setPermDropdownOpen(false)
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
+                          selected ? 'bg-[var(--bg-subtle)]' : 'hover:bg-[var(--bg-subtle)]/70'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-start gap-2">
+                          {pKey === 'full' ? (
+                            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          ) : pKey === 'read_only' ? (
+                            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                          ) : (
+                            <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-[12px] font-medium text-[var(--text-primary)]">{meta.label}</div>
+                            <div className="truncate text-[10px] text-[var(--text-secondary)]">{meta.desc}</div>
+                          </div>
+                        </div>
+                        {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
-          <div className="relative flex items-center gap-2">
+          <div ref={modelRef} className="relative flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setModelPopoverOpen(!modelPopoverOpen)}
-              className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08]"
+              className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08]"
             >
               <span>{modelLabel}</span>
               {currentModel.mod?.supports_reasoning && activeEffort !== 'off' && (
                 <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px]">
-                  思考·{activeEffort === 'low' ? '低' : activeEffort === 'high' ? '高' : '中'}
+                  思考·{activeEffortLabel}
                 </span>
               )}
               <ChevronDown className="h-3 w-3 opacity-60" />
@@ -483,6 +713,7 @@ export function ChatHomeView() {
                     <ReasoningSlider
                       compact
                       value={activeEffort}
+                      levels={currentModel.mod?.reasoning_levels}
                       onChange={(lvl) => void selectActiveModel(activeProviderID, activeModelID, lvl)}
                     />
                   </div>
@@ -587,6 +818,61 @@ export function ChatHomeView() {
                             </ReactMarkdown>
                           </div>
                         </div>
+                        {(msgArtifacts[m.id] || []).length > 0 && (
+                          <div className="mt-2 space-y-1.5">
+                            {(msgArtifacts[m.id] || []).map((art, aIdx) => (
+                              <div
+                                key={`${art.kind}-${art.id}-${aIdx}`}
+                                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] shadow-2xs"
+                              >
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                                    {art.kind === 'plugin' ? <Puzzle className="h-3.5 w-3.5" /> : <Workflow className="h-3.5 w-3.5" />}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium text-[var(--text-primary)]">
+                                      {art.kind === 'plugin' ? '已构建 Harness 模块' : '已生成自动化 Skill'}：{art.name}
+                                    </div>
+                                    <div className="truncate text-[10.5px] font-mono text-[var(--text-secondary)]">{art.id}</div>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {art.kind === 'plugin' && !art.approved && (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        await api.approveHarness(art.id)
+                                        await refreshHarness()
+                                        setMsgArtifacts((prev) => ({
+                                          ...prev,
+                                          [m.id]: (prev[m.id] || []).map((x, idx) =>
+                                            idx === aIdx ? { ...x, approved: true } : x,
+                                          ),
+                                        }))
+                                        pushToast({ title: '模块已批准并上线', body: art.name, kind: 'success' })
+                                      }}
+                                      className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white transition hover:opacity-90"
+                                    >
+                                      批准并启用
+                                    </button>
+                                  )}
+                                  {art.kind === 'plugin' && art.approved && (
+                                    <span className="rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-400">
+                                      已启用
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveNav(art.kind === 'plugin' ? 'harness-studio' : 'skills')}
+                                    className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                  >
+                                    {art.kind === 'plugin' ? '查看模块' : '查看技能'}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {m.content && !streaming && (
                           <div className="mt-1.5 flex items-center gap-3 px-1 opacity-75 transition group-hover:opacity-100">
                             <button
@@ -629,30 +915,34 @@ export function ChatHomeView() {
               </div>
             </div>
 
-            <div className="flex justify-center border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-6 py-3.5">
+            <div className="flex justify-center border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-6 py-2.5">
               {composerBlock}
             </div>
           </>
         )}
 
         {/* Expandable Apple-style Agent Observability Panel */}
-        {obsOpen && (
+        {obsTab && (
           <AgentObservabilityPanel
+            key={obsTab}
+            initialTab={obsTab}
             items={telemetryItems}
             summary={telemetrySummary}
             streaming={streaming}
-            onClose={() => setObsOpen(false)}
+            onClose={() => setObsTab(null)}
           />
         )}
 
-        {/* Always-available Apple-style bottom Telemetry Status Bar once conversation starts */}
+        {/* Bottom telemetry bar: hover = quick peek, click = open insight panel at that view */}
         {(!isEmpty || telemetryItems.length > 0) && (
           <AgentTelemetryBar
+            items={telemetryItems}
             summary={telemetrySummary}
             streaming={streaming}
             liveStatus={liveStatus}
-            expanded={obsOpen}
-            onToggle={() => setObsOpen(!obsOpen)}
+            modelLabel={modelLabel}
+            openTab={obsTab}
+            onOpen={(tab) => setObsTab(obsTab === tab ? null : tab)}
           />
         )}
       </div>

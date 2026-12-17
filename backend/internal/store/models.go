@@ -19,15 +19,34 @@ type AppSettings struct {
 	WorkspaceDir       string `json:"workspace_dir"`
 }
 
+// ReasoningLevel maps a UI tier label to the raw API parameter value.
+type ReasoningLevel struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
 type LLMModelConfig struct {
 	ID                string `json:"id"`
 	Name              string `json:"name"`
 	Enabled           bool   `json:"enabled"`
 	SupportsVision    bool   `json:"supports_vision"`
 	SupportsReasoning bool   `json:"supports_reasoning"`
-	ReasoningEffort   string `json:"reasoning_effort"` // off | low | medium | high
-	MaxTokens         int    `json:"max_tokens"`
-	ContextWindow     int    `json:"context_window"`
+	ReasoningEffort   string `json:"reasoning_effort"` // default tier label, or "off"
+	// ReasoningParam is the request body field carrying the tier value.
+	// "reasoning_effort" (default, OpenAI/DeepSeek style) or a dotted path such as
+	// "thinking.budget_tokens" / "enable_thinking" for other providers.
+	ReasoningParam  string           `json:"reasoning_param"`
+	ReasoningLevels []ReasoningLevel `json:"reasoning_levels"`
+	MaxTokens       int              `json:"max_tokens"`
+	ContextWindow   int              `json:"context_window"`
+}
+
+type SessionSearchHit struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	GroupName string `json:"group_name"`
+	MatchKind string `json:"match_kind"`
+	Snippet   string `json:"snippet"`
 }
 
 type LLMProvider struct {

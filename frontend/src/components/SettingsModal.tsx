@@ -535,11 +535,103 @@ export function SettingsModal() {
                             </div>
 
                             {m.supports_reasoning && (
-                              <ReasoningSlider
-                                compact
-                                value={m.reasoning_effort}
-                                onChange={(lvl) => updateModel(idx, { reasoning_effort: lvl })}
-                              />
+                              <div className="space-y-2.5">
+                                <ReasoningSlider
+                                  compact
+                                  value={m.reasoning_effort}
+                                  levels={m.reasoning_levels}
+                                  onChange={(lvl) => updateModel(idx, { reasoning_effort: lvl })}
+                                />
+                                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                                      API 参数名（支持点分路径如 <code className="text-[var(--accent)]">thinking.budget_tokens</code>）
+                                    </span>
+                                    <input
+                                      list={`reasoning-param-presets-${idx}`}
+                                      value={m.reasoning_param ?? 'reasoning_effort'}
+                                      onChange={(e) => updateModel(idx, { reasoning_param: e.target.value })}
+                                      placeholder="reasoning_effort"
+                                      className="apple-input w-48 px-2.5 py-1 text-[11.5px] font-mono"
+                                    />
+                                    <datalist id={`reasoning-param-presets-${idx}`}>
+                                      <option value="reasoning_effort" />
+                                      <option value="thinking.budget_tokens" />
+                                      <option value="enable_thinking" />
+                                      <option value="reasoning.effort" />
+                                    </datalist>
+                                  </div>
+
+                                  <div className="grid grid-cols-[1fr_1fr_28px] gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
+                                    <span>档位显示名</span>
+                                    <span>API 参数值（支持字符串 / 数字 / true）</span>
+                                    <span />
+                                  </div>
+
+                                  {(m.reasoning_levels && m.reasoning_levels.length > 0
+                                    ? m.reasoning_levels
+                                    : [
+                                        { label: 'low', value: 'low' },
+                                        { label: 'medium', value: 'medium' },
+                                        { label: 'high', value: 'high' },
+                                      ]
+                                  ).map((tier, tIdx, arr) => (
+                                    <div key={tIdx} className="grid grid-cols-[1fr_1fr_28px] items-center gap-1.5">
+                                      <input
+                                        value={tier.label}
+                                        onChange={(e) => {
+                                          const next = arr.map((x, j) => (j === tIdx ? { ...x, label: e.target.value } : x))
+                                          updateModel(idx, { reasoning_levels: next })
+                                        }}
+                                        placeholder="如 low / 深度"
+                                        className="apple-input px-2.5 py-1 text-[11.5px]"
+                                      />
+                                      <input
+                                        value={tier.value}
+                                        onChange={(e) => {
+                                          const next = arr.map((x, j) => (j === tIdx ? { ...x, value: e.target.value } : x))
+                                          updateModel(idx, { reasoning_levels: next })
+                                        }}
+                                        placeholder="如 low / 16000 / true"
+                                        className="apple-input px-2.5 py-1 text-[11.5px] font-mono"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={arr.length <= 1}
+                                        onClick={() => {
+                                          const next = arr.filter((_, j) => j !== tIdx)
+                                          updateModel(idx, { reasoning_levels: next })
+                                        }}
+                                        title="删除档位"
+                                        className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-red-500/10 hover:text-red-400 disabled:opacity-30"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  ))}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const base =
+                                        m.reasoning_levels && m.reasoning_levels.length > 0
+                                          ? m.reasoning_levels
+                                          : [
+                                              { label: 'low', value: 'low' },
+                                              { label: 'medium', value: 'medium' },
+                                              { label: 'high', value: 'high' },
+                                            ]
+                                      updateModel(idx, {
+                                        reasoning_levels: [...base, { label: `档位${base.length + 1}`, value: '' }],
+                                      })
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <Plus className="h-3 w-3" />
+                                    添加档位
+                                  </button>
+                                </div>
+                              </div>
                             )}
 
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,14 +149,13 @@ func ResolveActiveModel(
 		cfg.MaxTokens = &mt
 	}
 	if meta.SupportsReasoning {
-		switch strings.ToLower(effort) {
-		case "low":
-			cfg.ReasoningEffort = openai.ReasoningEffortLevelLow
-		case "medium":
-			cfg.ReasoningEffort = openai.ReasoningEffortLevelMedium
-		case "high":
-			cfg.ReasoningEffort = openai.ReasoningEffortLevelHigh
+		var levels []store.ReasoningLevel
+		param := ""
+		if modelCfg != nil {
+			levels = modelCfg.ReasoningLevels
+			param = modelCfg.ReasoningParam
 		}
+		applyReasoning(cfg, param, levels, effort)
 	}
 
 	cm, err := openai.NewChatModel(ctx, cfg)
@@ -163,6 +163,97 @@ func ResolveActiveModel(
 		return nil, meta, err
 	}
 	return cm, meta, nil
+}
+
+// DefaultReasoningLevels is used when a model has no custom tiers configured.
+var DefaultReasoningLevels = []store.ReasoningLevel{
+	{Label: "low", Value: "low"},
+	{Label: "medium", Value: "medium"},
+	{Label: "high", Value: "high"},
+}
+
+// applyReasoning maps the selected tier label to the provider request field.
+// "reasoning_effort" with low/medium/high uses Eino's native field; any other
+// param or value (e.g. "xhigh", "thinking.budget_tokens"=4096) goes into ExtraFields.
+func applyReasoning(cfg *openai.ChatModelConfig, param string, levels []store.ReasoningLevel, effort string) {
+	effort = strings.TrimSpace(effort)
+	if effort == "" || strings.EqualFold(effort, "off") {
+		return
+	}
+	if len(levels) == 0 {
+		levels = DefaultReasoningLevels
+	}
+	value := ""
+	for _, l := range levels {
+		if strings.EqualFold(l.Label, effort) {
+			value = strings.TrimSpace(l.Value)
+			break
+		}
+	}
+	if value == "" {
+		value = effort
+	}
+	param = strings.TrimSpace(param)
+	if param == "" {
+		param = "reasoning_effort"
+	}
+	if param == "reasoning_effort" {
+		switch strings.ToLower(value) {
+		case "low":
+			cfg.ReasoningEffort = openai.ReasoningEffortLevelLow
+			return
+		case "medium":
+			cfg.ReasoningEffort = openai.ReasoningEffortLevelMedium
+			return
+		case "high":
+			cfg.ReasoningEffort = openai.ReasoningEffortLevelHigh
+			return
+		}
+	}
+	if cfg.ExtraFields == nil {
+		cfg.ExtraFields = map[string]any{}
+	}
+	setDottedField(cfg.ExtraFields, param, parseParamValue(value))
+}
+
+// parseParamValue converts tier text to a typed JSON value (number, bool, object or string).
+func parseParamValue(v string) any {
+	if v == "true" {
+		return true
+	}
+	if v == "false" {
+		return false
+	}
+	if i, err := strconv.Atoi(v); err == nil {
+		return i
+	}
+	if f, err := strconv.ParseFloat(v, 64); err == nil {
+		return f
+	}
+	if strings.HasPrefix(v, "{") || strings.HasPrefix(v, "[") {
+		var obj any
+		if json.Unmarshal([]byte(v), &obj) == nil {
+			return obj
+		}
+	}
+	return v
+}
+
+func setDottedField(m map[string]any, path string, val any) {
+	parts := strings.Split(path, ".")
+	cur := m
+	for i, p := range parts {
+		if i == len(parts)-1 {
+			cur[p] = val
+			return
+		}
+		next, ok := cur[p].(map[string]any)
+		if !ok {
+			next = map[string]any{}
+			cur[p] = next
+		}
+		cur = next
+	}
 }
 
 // NewChatModel keeps compatibility for WorkflowEngine using active provider settings.

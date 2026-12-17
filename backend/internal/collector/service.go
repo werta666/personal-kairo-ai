@@ -1,8 +1,12 @@
 package collector
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,6 +181,9 @@ func (s *Service) SaveSkill(ctx context.Context, sk *store.Skill) (*store.Skill,
 		return nil, err
 	}
 	_, _ = s.store.GetOrCreateActiveBatch(ctx, sk.ID, batchKeyForCycle(sk.Cycle))
+	if s.emit != nil {
+		s.emit("skill.updated", sk)
+	}
 	return sk, nil
 }
 
@@ -188,7 +195,180 @@ func (s *Service) DeleteSkill(ctx context.Context, id string) error {
 	if sk != nil && sk.DirPath != "" {
 		_ = os.RemoveAll(filepath.Join(s.workspaceDir, filepath.FromSlash(sk.DirPath)))
 	}
-	return s.store.DeleteSkill(ctx, id)
+	if err := s.store.DeleteSkill(ctx, id); err != nil {
+		return err
+	}
+	if s.emit != nil {
+		s.emit("skill.updated", map[string]string{"deleted": id})
+	}
+	return nil
+}
+
+// ImportFromLocalDir imports a local skill folder containing SKILL.md and/or manifest.yaml.
+func (s *Service) ImportFromLocalDir(ctx context.Context, srcDir string) (*store.Skill, error) {
+	info, err := os.Stat(srcDir)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("无效的本地技能目录: %s", srcDir)
+	}
+	manifestBytes, _ := os.ReadFile(filepath.Join(srcDir, "manifest.yaml"))
+	skillMDBytes, _ := os.ReadFile(filepath.Join(srcDir, "SKILL.md"))
+	if len(manifestBytes) == 0 && len(skillMDBytes) == 0 {
+		return nil, fmt.Errorf("目录中未找到 SKILL.md 或 manifest.yaml")
+	}
+	return s.parseAndSaveSkill(ctx, filepath.Base(srcDir), manifestBytes, skillMDBytes)
+}
+
+// ImportFromUpload imports a .zip skill archive or standalone .md/.yaml skill file.
+func (s *Service) ImportFromUpload(ctx context.Context, filename string, data []byte) (*store.Skill, error) {
+	ext := strings.ToLower(filepath.Ext(filename))
+	base := strings.TrimSuffix(filepath.Base(filename), ext)
+	if ext == ".zip" {
+		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return nil, fmt.Errorf("解析压缩包失败: %w", err)
+		}
+		var manifestBytes, skillMDBytes []byte
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			bn := strings.ToLower(filepath.Base(f.Name))
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			b, _ := io.ReadAll(io.LimitReader(rc, 2<<20))
+			_ = rc.Close()
+			if bn == "manifest.yaml" || bn == "manifest.yml" {
+				manifestBytes = b
+			} else if bn == "skill.md" {
+				skillMDBytes = b
+			}
+		}
+		if len(manifestBytes) == 0 && len(skillMDBytes) == 0 {
+			return nil, fmt.Errorf("压缩包中未找到 SKILL.md 或 manifest.yaml")
+		}
+		return s.parseAndSaveSkill(ctx, base, manifestBytes, skillMDBytes)
+	}
+	if ext == ".yaml" || ext == ".yml" {
+		return s.parseAndSaveSkill(ctx, base, data, nil)
+	}
+	return s.parseAndSaveSkill(ctx, base, nil, data)
+}
+
+// InstallFromURL downloads a remote SKILL.md, manifest.yaml, or .zip package and installs it.
+func (s *Service) InstallFromURL(ctx context.Context, rawURL string) (*store.Skill, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return nil, fmt.Errorf("请输入以 http:// 或 https:// 开头的外部链接")
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("下载失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Base(strings.Split(rawURL, "?")[0])
+	if name == "" || name == "." || name == "/" {
+		name = "remote-skill.md"
+	}
+	return s.ImportFromUpload(ctx, name, data)
+}
+
+func (s *Service) parseAndSaveSkill(ctx context.Context, fallbackName string, manifestBytes, skillMDBytes []byte) (*store.Skill, error) {
+	var m SkillManifest
+	if len(manifestBytes) > 0 {
+		_ = yaml.Unmarshal(manifestBytes, &m)
+	}
+	mdStr := string(skillMDBytes)
+	if m.Name == "" || m.Description == "" || m.ID == "" {
+		fmName, fmDesc := parseSkillFrontmatter(mdStr)
+		if m.ID == "" && fmName != "" {
+			m.ID = fmName
+		}
+		if m.Name == "" {
+			if fmName != "" {
+				m.Name = fmName
+			} else {
+				m.Name = fallbackName
+			}
+		}
+		if m.Description == "" {
+			m.Description = fmDesc
+		}
+	}
+	id := sanitizeSkillID(m.ID)
+	if id == "" {
+		id = sanitizeSkillID(fallbackName)
+	}
+	if id == "" {
+		id = "skill-" + uuid.NewString()[:6]
+	}
+	enabled := true
+	if m.Enabled != nil {
+		enabled = *m.Enabled
+	}
+	if m.Trigger.Mode == "" {
+		m.Trigger.Mode = "manual"
+	}
+	if m.Trigger.Cycle == "" {
+		m.Trigger.Cycle = "ongoing"
+	}
+	sk := &store.Skill{
+		ID:          id,
+		Name:        m.Name,
+		Description: m.Description,
+		DirPath:     "skills/" + id,
+		TriggerMode: m.Trigger.Mode,
+		Cycle:       m.Trigger.Cycle,
+		Slots:       m.Slots,
+		Workflow:    m.Workflow,
+		Output:      m.Output,
+		Enabled:     enabled,
+		SkillMD:     mdStr,
+	}
+	return s.SaveSkill(ctx, sk)
+}
+
+func parseSkillFrontmatter(md string) (name, desc string) {
+	norm := strings.ReplaceAll(md, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "---\n") {
+		return "", ""
+	}
+	end := strings.Index(norm[4:], "\n---")
+	if end < 0 {
+		return "", ""
+	}
+	var fm struct {
+		Name        string `yaml:"name"`
+		Description string `yaml:"description"`
+	}
+	_ = yaml.Unmarshal([]byte(norm[4:4+end]), &fm)
+	return strings.TrimSpace(fm.Name), strings.TrimSpace(fm.Description)
+}
+
+func sanitizeSkillID(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else if r == ' ' {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-_")
 }
 
 func (s *Service) ListSkillsWithStatus(ctx context.Context) (any, error) {

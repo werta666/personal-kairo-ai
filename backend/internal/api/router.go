@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -338,6 +339,59 @@ func NewRouter(d Deps) http.Handler {
 			}
 			writeJSON(w, 200, saved)
 		})
+		r.Post("/skills/import-local", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Path string `json:"path"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Path) == "" {
+				writeErr(w, 400, fmt.Errorf("local directory path required"))
+				return
+			}
+			sk, err := d.Collector.ImportFromLocalDir(r.Context(), in.Path)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, sk)
+		})
+		r.Post("/skills/import-file", func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseMultipartForm(16 << 20); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			file, header, err := r.FormFile("file")
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			defer file.Close()
+			data, err := io.ReadAll(io.LimitReader(file, 16<<20))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			sk, err := d.Collector.ImportFromUpload(r.Context(), header.Filename, data)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, sk)
+		})
+		r.Post("/skills/install-url", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				URL string `json:"url"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.URL) == "" {
+				writeErr(w, 400, fmt.Errorf("url required"))
+				return
+			}
+			sk, err := d.Collector.InstallFromURL(r.Context(), in.URL)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, sk)
+		})
 		r.Delete("/skills/{id}", func(w http.ResponseWriter, r *http.Request) {
 			if err := d.Collector.DeleteSkill(r.Context(), chi.URLParam(r, "id")); err != nil {
 				writeErr(w, 500, err)
@@ -523,6 +577,51 @@ func NewRouter(d Deps) http.Handler {
 			}
 			writeJSON(w, 200, map[string]any{"ok": true})
 		})
+		r.Put("/harness/plugins/{id}", func(w http.ResponseWriter, r *http.Request) {
+			var raw json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			p, err := d.Harness.UpdatePlugin(r.Context(), chi.URLParam(r, "id"), raw, true)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, p)
+		})
+		r.Post("/harness/validate", func(w http.ResponseWriter, r *http.Request) {
+			var raw json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			rep, _ := d.Harness.ValidateRaw(raw)
+			writeJSON(w, 200, rep)
+		})
+		r.Get("/harness/plugins/{id}/history", func(w http.ResponseWriter, r *http.Request) {
+			versions, err := d.Harness.ListHistory(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"versions": versions})
+		})
+		r.Post("/harness/plugins/{id}/rollback", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Version string `json:"version"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Version == "" {
+				writeErr(w, 400, fmt.Errorf("version required"))
+				return
+			}
+			p, err := d.Harness.Rollback(r.Context(), chi.URLParam(r, "id"), in.Version)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, p)
+		})
 		r.Get("/harness/plugins/{id}/records", func(w http.ResponseWriter, r *http.Request) {
 			col := r.URL.Query().Get("collection")
 			recs, err := d.Store.ListPluginRecords(r.Context(), chi.URLParam(r, "id"), col)
@@ -618,7 +717,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, 200, map[string]any{"ok": true})
 		})
 
-		// Lightweight Chat Agent (SSE Streaming + Groups + Telemetry)
+		// Lightweight Chat Agent (SSE Streaming + Groups + Telemetry + Search)
 		r.Get("/chat/sessions", func(w http.ResponseWriter, r *http.Request) {
 			list, err := d.Store.ListChatSessions(r.Context())
 			if err != nil {
@@ -626,6 +725,28 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			writeJSON(w, 200, list)
+		})
+		r.Get("/chat/sessions/search", func(w http.ResponseWriter, r *http.Request) {
+			q := strings.TrimSpace(r.URL.Query().Get("q"))
+			hits, err := d.Store.SearchChatSessions(r.Context(), q, 30)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, hits)
+		})
+		r.Delete("/chat/groups/{name}", func(w http.ResponseWriter, r *http.Request) {
+			groupName := strings.TrimSpace(chi.URLParam(r, "name"))
+			if groupName == "" || groupName == "默认分组" {
+				writeErr(w, 400, fmt.Errorf("cannot delete default group"))
+				return
+			}
+			deleted, err := d.Store.DeleteChatGroup(r.Context(), groupName)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "deleted_sessions": deleted})
 		})
 		r.Post("/chat/sessions", func(w http.ResponseWriter, r *http.Request) {
 			var in struct {
@@ -727,7 +848,10 @@ func NewRouter(d Deps) http.Handler {
 				ProviderID      string                `json:"provider_id"`
 				ModelID         string                `json:"model_id"`
 				ReasoningEffort string                `json:"reasoning_effort"`
+				Mode            string                `json:"mode"`
+				Permission      string                `json:"permission"`
 				Images          []eino.ChatImageInput `json:"images"`
+				Attachments     []eino.ChatAttachment `json:"attachments"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Message) == "" {
 				writeErr(w, 400, fmt.Errorf("message required"))
@@ -743,7 +867,10 @@ func NewRouter(d Deps) http.Handler {
 				ProviderID:      in.ProviderID,
 				ModelID:         in.ModelID,
 				ReasoningEffort: in.ReasoningEffort,
+				Mode:            in.Mode,
+				Permission:      in.Permission,
 				Images:          in.Images,
+				Attachments:     in.Attachments,
 			}
 			err = d.Agent.ChatStream(r.Context(), id, opts, in.Message, func(ev eino.StreamEvent) {
 				b, _ := json.Marshal(ev)

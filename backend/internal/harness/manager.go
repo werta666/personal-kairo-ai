@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -220,6 +222,127 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 	return err
 }
 
+// UpdatePlugin allows post-generation editing & version iteration (with automatic snapshot history).
+func (m *Manager) UpdatePlugin(ctx context.Context, id string, raw json.RawMessage, bumpVersion bool) (*store.HarnessPlugin, error) {
+	var spec PluginSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return nil, fmt.Errorf("parse plugin json: %w", err)
+	}
+	if spec.ID == "" {
+		spec.ID = id
+	}
+	if spec.ID != id {
+		return nil, fmt.Errorf("plugin id mismatch (%s != %s)", spec.ID, id)
+	}
+	if err := ValidateSpec(&spec); err != nil {
+		return nil, err
+	}
+
+	existing, _ := m.store.GetHarnessPlugin(ctx, id)
+	status := "staging"
+	targetDir := filepath.Join(m.workspaceDir, "harness", "staging", id)
+	if existing != nil && (existing.Status == "active" || existing.Status == "disabled") {
+		status = existing.Status
+		targetDir = filepath.Join(m.workspaceDir, "harness", "plugins", id)
+	}
+
+	// Snapshot previous plugin.json before overwriting
+	if prevBytes, err := os.ReadFile(filepath.Join(targetDir, "plugin.json")); err == nil {
+		var prevSpec PluginSpec
+		if json.Unmarshal(prevBytes, &prevSpec) == nil && prevSpec.Version != "" {
+			histDir := filepath.Join(targetDir, "history")
+			_ = os.MkdirAll(histDir, 0o755)
+			_ = os.WriteFile(filepath.Join(histDir, "v"+prevSpec.Version+".json"), prevBytes, 0o644)
+			if bumpVersion && spec.Version == prevSpec.Version {
+				spec.Version = bumpPatchVersion(prevSpec.Version)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return nil, err
+	}
+	pretty, _ := json.MarshalIndent(spec, "", "  ")
+	if err := os.WriteFile(filepath.Join(targetDir, "plugin.json"), pretty, 0o644); err != nil {
+		return nil, err
+	}
+
+	uiRaw, _ := json.Marshal(spec.UISchema)
+	rec := &store.HarnessPlugin{
+		ID:           spec.ID,
+		Name:         spec.Name,
+		Description:  spec.Description,
+		Icon:         spec.Icon,
+		Version:      spec.Version,
+		Status:       status,
+		SidebarEntry: spec.SidebarEntry,
+		Manifest:     spec.MarshalManifest(),
+		UISchema:     uiRaw,
+	}
+	if err := m.store.UpsertHarnessPlugin(ctx, rec); err != nil {
+		return nil, err
+	}
+	if status == "active" {
+		m.mu.Lock()
+		m.plugins[spec.ID] = spec
+		m.mu.Unlock()
+	}
+	if m.emit != nil {
+		m.emit("harness.updated", rec)
+	}
+	return rec, nil
+}
+
+func (m *Manager) ListHistory(id string) ([]string, error) {
+	for _, sub := range []string{"plugins", "staging"} {
+		histDir := filepath.Join(m.workspaceDir, "harness", sub, id, "history")
+		entries, err := os.ReadDir(histDir)
+		if err != nil {
+			continue
+		}
+		var versions []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+				versions = append(versions, strings.TrimSuffix(strings.TrimPrefix(e.Name(), "v"), ".json"))
+			}
+		}
+		sort.Sort(sort.Reverse(sort.StringSlice(versions)))
+		return versions, nil
+	}
+	return []string{}, nil
+}
+
+func (m *Manager) Rollback(ctx context.Context, id, version string) (*store.HarnessPlugin, error) {
+	for _, sub := range []string{"plugins", "staging"} {
+		snapPath := filepath.Join(m.workspaceDir, "harness", sub, id, "history", "v"+version+".json")
+		raw, err := os.ReadFile(snapPath)
+		if err == nil {
+			return m.UpdatePlugin(ctx, id, raw, false)
+		}
+	}
+	return nil, fmt.Errorf("version %s snapshot not found", version)
+}
+
+func (m *Manager) ValidateRaw(raw json.RawMessage) (QualityReport, error) {
+	var spec PluginSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return QualityReport{Score: 0, Errors: []string{err.Error()}}, err
+	}
+	return ValidateWithReport(&spec), nil
+}
+
+func bumpPatchVersion(v string) string {
+	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	if len(parts) != 3 {
+		return "1.0.1"
+	}
+	patch, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return "1.0.1"
+	}
+	return fmt.Sprintf("%s.%s.%d", parts[0], parts[1], patch+1)
+}
+
 func (m *Manager) InvokeAction(ctx context.Context, pluginID, actionName string, payload json.RawMessage) (any, error) {
 	m.mu.RLock()
 	spec, ok := m.plugins[pluginID]
@@ -275,13 +398,16 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, actionName string,
 }
 
 // DynamicTools exposes active plugin actions as Eino BaseTools to the ChatModelAgent.
-func (m *Manager) DynamicTools(_ context.Context) []tool.BaseTool {
+func (m *Manager) DynamicTools(_ context.Context, allowScript bool) []tool.BaseTool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	var out []tool.BaseTool
 	for _, spec := range m.plugins {
 		for _, act := range spec.Actions {
+			if act.Type == "script" && !allowScript {
+				continue
+			}
 			pID := spec.ID
 			aName := act.Name
 			toolName := fmt.Sprintf("plugin_%s_%s", strings.ReplaceAll(pID, "-", "_"), aName)

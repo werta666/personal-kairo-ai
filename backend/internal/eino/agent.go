@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 
 	"kairo/backend/internal/config"
+	"kairo/backend/internal/exporter"
 	"kairo/backend/internal/store"
 	"kairo/backend/internal/vault"
 )
@@ -41,7 +42,8 @@ type CalendarController interface {
 
 type HarnessBridge interface {
 	ProposeFromJSON(ctx context.Context, rawSpec json.RawMessage) (*store.HarnessPlugin, error)
-	DynamicTools(ctx context.Context) []tool.BaseTool
+	UpdatePlugin(ctx context.Context, id string, raw json.RawMessage, bumpVersion bool) (*store.HarnessPlugin, error)
+	DynamicTools(ctx context.Context, allowScript bool) []tool.BaseTool
 }
 
 type ChatImageInput struct {
@@ -49,22 +51,34 @@ type ChatImageInput struct {
 	DataURL string `json:"data_url"`
 }
 
+type ChatAttachment struct {
+	DocID string `json:"doc_id,omitempty"`
+	Path  string `json:"path,omitempty"`
+	Title string `json:"title,omitempty"`
+}
+
 type ChatOptions struct {
 	WorkspaceID     string           `json:"workspace_id"`
 	ProviderID      string           `json:"provider_id"`
 	ModelID         string           `json:"model_id"`
 	ReasoningEffort string           `json:"reasoning_effort"`
+	Mode            string           `json:"mode,omitempty"`       // standard | retrieval | create
+	Permission      string           `json:"permission,omitempty"` // read_only | workspace | full
 	Images          []ChatImageInput `json:"images,omitempty"`
+	Attachments     []ChatAttachment `json:"attachments,omitempty"`
 }
 
 type StreamEvent struct {
-	Type      string                         `json:"type"` // status | delta | tool_start | tool_end | telemetry | done | error
-	Content   string                         `json:"content,omitempty"`
-	Tool      string                         `json:"tool,omitempty"`
-	Duration  int64                          `json:"duration_ms,omitempty"`
-	Summary   string                         `json:"summary,omitempty"`
-	Telemetry *store.ChatTelemetry           `json:"telemetry,omitempty"`
-	Session   *store.SessionTelemetrySummary `json:"session_summary,omitempty"`
+	Type         string                         `json:"type"` // status | delta | tool_start | tool_end | artifact | telemetry | done | error
+	Content      string                         `json:"content,omitempty"`
+	Tool         string                         `json:"tool,omitempty"`
+	Duration     int64                          `json:"duration_ms,omitempty"`
+	Summary      string                         `json:"summary,omitempty"`
+	ArtifactKind string                         `json:"artifact_kind,omitempty"` // plugin | skill
+	ArtifactID   string                         `json:"artifact_id,omitempty"`
+	ArtifactName string                         `json:"artifact_name,omitempty"`
+	Telemetry    *store.ChatTelemetry           `json:"telemetry,omitempty"`
+	Session      *store.SessionTelemetrySummary `json:"session_summary,omitempty"`
 }
 
 // AgentService wraps Eino ADK ChatModelAgent + skill/filesystem middlewares + Kairo domain tools.
@@ -136,6 +150,10 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		}
 	}
 	scopedFS := NewScopedWorkspaceFS(a.cfg.WorkspaceDir, wsProfile.ReadDirs, wsProfile.OutputDir)
+	perm := NormalizePermission(opts.Permission)
+	if perm == PermFull {
+		scopedFS.AllowReadRootWrites()
+	}
 
 	prevItems, _, _ := a.store.ListChatTelemetry(ctx, sessionID)
 	roundIdx := len(prevItems) + 1
@@ -185,9 +203,15 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		switch m.Role {
 		case "user":
 			isLatestUser := idx == len(slice)-1
+			msgText := m.Content
+			if isLatestUser && len(opts.Attachments) > 0 {
+				if attachBlock := a.buildAttachmentBlock(ctx, scopedFS, opts.Attachments); attachBlock != "" {
+					msgText += "\n\n" + attachBlock
+				}
+			}
 			if isLatestUser && len(opts.Images) > 0 && meta.SupportsVision {
 				parts := []schema.MessageInputPart{
-					{Type: schema.ChatMessagePartTypeText, Text: m.Content},
+					{Type: schema.ChatMessagePartTypeText, Text: msgText},
 				}
 				for _, img := range opts.Images {
 					if img.DataURL == "" {
@@ -206,14 +230,14 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 					UserInputMultiContent: parts,
 				})
 			} else {
-				einoHistory = append(einoHistory, schema.UserMessage(m.Content))
+				einoHistory = append(einoHistory, schema.UserMessage(msgText))
 			}
 		case "assistant":
 			einoHistory = append(einoHistory, schema.AssistantMessage(m.Content, nil))
 		}
 	}
 
-	toolsList, err := a.buildTools(ctx, wsProfile, settings.HarnessAutoPropose)
+	toolsList, err := a.buildTools(ctx, wsProfile, scopedFS, settings.HarnessAutoPropose || opts.Mode == "create", perm)
 	if err != nil {
 		return err
 	}
@@ -241,20 +265,27 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	instruction := fmt.Sprintf(`你是 Kairo（开罗），一个克制、高效、懂用户工作节奏的个人桌面 AI 助手。
 当前日期时间：%s
 当前工作区：%s
+当前权限模式：%s
 内容读取目录：%s
 产出内容目录：%s
 内建目录：library/（资料库）、memory/（Obsidian 双链记忆库）、skills/（自编排技能）、outputs/（默认产出区）、harness/（模块扩展）。
 
 原则：
-1. 优先调用工具（search_vault / list_workspace_files / skill / calendar_manage / write_output_file）查询真实资料或交付成果，不编造内容。
-2. 需要给用户产出文档/报表时，优先使用 write_output_file 写入当前工作区的产出目录。
-3. 当用户希望你“新增一个功能模块 / 新建侧边栏入口 / 追踪某类数据”时，使用 propose_harness_plugin 提交插件草案（进入 staging 待用户审批）。
-4. 回答简洁、结构清晰、默认中文。`,
+1. 优先调用工具（search_vault / read_document / list_workspace_files / skill / calendar_manage / write_output_file）查询真实资料或交付成果，不编造内容。
+2. 遇到 .xlsx/.docx/.pptx/.csv 表格或文档，优先使用 read_document 分段读取完整 Markdown 表格，再用 write_output_file 输出新的 .md/.xlsx/.docx/.html 文件到产出目录（不直接破坏原文件）。
+3. 回答简洁、结构清晰、默认中文。`,
 		time.Now().Format("2006-01-02 15:04"),
 		wsProfile.Name,
+		PermissionLabel(perm),
 		strings.Join(wsProfile.ReadDirs, "; "),
 		wsProfile.OutputDir,
 	)
+	switch opts.Mode {
+	case "retrieval":
+		instruction += "\n\n【当前对话模式：记忆与资料检索】请优先检索 library/ 与 memory/ 真实记录并附出处。"
+	case "create":
+		instruction += "\n\n" + createModeGuide
+	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "KairoAssistant",
@@ -263,7 +294,8 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		Model:       cm,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
-				Tools: toolsList,
+				Tools:               toolsList,
+				ToolCallMiddlewares: []compose.ToolMiddleware{PermissionMiddleware(perm)},
 			},
 		},
 		Handlers:      handlers,
@@ -343,6 +375,17 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 				Summary:    summary,
 			})
 			emit(StreamEvent{Type: "tool_end", Tool: toolName, Duration: durMs, Summary: summary})
+			if mv.Message != nil && (toolName == "propose_harness_plugin" || toolName == "update_harness_plugin" || toolName == "create_or_update_skill") {
+				if kind, artID, artName := parseToolArtifact(toolName, mv.Message.Content); artID != "" {
+					emit(StreamEvent{
+						Type:         "artifact",
+						ArtifactKind: kind,
+						ArtifactID:   artID,
+						ArtifactName: artName,
+						Summary:      summary,
+					})
+				}
+			}
 			emit(StreamEvent{Type: "status", Content: "thinking"})
 			continue
 		}
@@ -489,7 +532,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 	})
 }
 
-func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfile, allowSelfExtend bool) ([]tool.BaseTool, error) {
+func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfile, scopedFS *WorkspaceFS, allowSelfExtend bool, perm string) ([]tool.BaseTool, error) {
 	type searchVaultIn struct {
 		Query string `json:"query" jsonschema:"required,description=搜索关键词或自然语言问题"`
 		Kind  string `json:"kind,omitempty" jsonschema:"description=可选过滤：library 或 memory"`
@@ -541,12 +584,72 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		return nil, err
 	}
 
-	type writeOutIn struct {
-		Filename string `json:"filename" jsonschema:"required,description=输出文件名，例如 report.md"`
-		Title    string `json:"title" jsonschema:"required,description=文档或报表标题"`
-		Content  string `json:"content" jsonschema:"required,description=完整文本或 Markdown 内容"`
+	type readDocIn struct {
+		PathOrID  string `json:"path_or_id" jsonschema:"required,description=资料库文档 UUID 或工作区可读文件路径"`
+		StartLine int    `json:"start_line,omitempty" jsonschema:"description=起始行号（1-based，默认 1）"`
+		Limit     int    `json:"limit,omitempty" jsonschema:"description=返回行数（默认 160，最大 400）"`
 	}
-	writeOutputTool, err := utils.InferTool("write_output_file", "将生成的文档或报表写入当前工作区的产出内容目录并登记到产出区", func(ctx context.Context, in writeOutIn) (any, error) {
+	readDocTool, err := utils.InferTool("read_document", "按分页读取工作区或资料库中的 Markdown / Word(.docx) / Excel(.xlsx) / PPTX / CSV / PDF 文档，自动转换为结构化 Markdown", func(ctx context.Context, in readDocIn) (any, error) {
+		var absPath, title string
+		if uid, parseErr := uuid.Parse(strings.TrimSpace(in.PathOrID)); parseErr == nil {
+			doc, err := a.store.GetDocumentByID(ctx, uid)
+			if err != nil {
+				return nil, fmt.Errorf("未找到文档 %s: %w", in.PathOrID, err)
+			}
+			title = doc.Title
+			absPath = filepath.Join(a.cfg.WorkspaceDir, doc.RelPath)
+		} else {
+			absPath = in.PathOrID
+			title = filepath.Base(absPath)
+		}
+		safeAbs, err := scopedFS.ResolveReadPath(absPath)
+		if err != nil {
+			return nil, err
+		}
+		md, err := vault.ToMarkdown(safeAbs)
+		if err != nil || strings.TrimSpace(md) == "" {
+			txt, _, extErr := vault.ExtractText(safeAbs)
+			if extErr != nil {
+				return nil, extErr
+			}
+			md = txt
+		}
+		lines := strings.Split(md, "\n")
+		start := in.StartLine
+		if start < 1 {
+			start = 1
+		}
+		limit := in.Limit
+		if limit <= 0 || limit > 400 {
+			limit = 160
+		}
+		if start > len(lines) {
+			return map[string]any{"title": title, "total_lines": len(lines), "content": "", "truncated": false}, nil
+		}
+		end := start - 1 + limit
+		if end > len(lines) {
+			end = len(lines)
+		}
+		return map[string]any{
+			"title":       title,
+			"format":      "markdown",
+			"total_lines": len(lines),
+			"start_line":  start,
+			"end_line":    end,
+			"truncated":   end < len(lines),
+			"content":     strings.Join(lines[start-1:end], "\n"),
+		}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	type writeOutIn struct {
+		Filename string `json:"filename" jsonschema:"required,description=输出文件名，支持 .md / .docx / .xlsx / .html"`
+		Title    string `json:"title" jsonschema:"required,description=文档或报表标题"`
+		Content  string `json:"content" jsonschema:"required,description=完整文本或 Markdown 内容（写入 .xlsx 时包含 Markdown 表格）"`
+	}
+	writeOutputTool, err := utils.InferTool("write_output_file", "将生成的文档或报表写入当前工作区产出目录（自动支持导出 .md / .docx / .xlsx / .html）并登记到产出区", func(ctx context.Context, in writeOutIn) (any, error) {
 		outDir := strings.TrimSpace(ws.OutputDir)
 		if outDir == "" {
 			outDir = filepath.Join(a.cfg.WorkspaceDir, "outputs")
@@ -559,16 +662,32 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 			base = "agent-output.md"
 		}
 		target := filepath.Join(outDir, base)
-		if err := os.WriteFile(target, []byte(in.Content), 0o644); err != nil {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), ".")
+		if ext == "" {
+			ext = "md"
+			target += ".md"
+		}
+		var rawBytes []byte
+		var genErr error
+		switch ext {
+		case "docx":
+			rawBytes, genErr = exporter.MarkdownToDOCX(in.Title, in.Content)
+		case "xlsx":
+			rawBytes, genErr = exporter.MarkdownToXLSX(in.Content)
+		case "html":
+			rawBytes = []byte(exporter.MarkdownToHTML(in.Title, in.Content))
+		default:
+			rawBytes = []byte(in.Content)
+		}
+		if genErr != nil {
+			return nil, genErr
+		}
+		if err := os.WriteFile(target, rawBytes, 0o644); err != nil {
 			return nil, err
 		}
 		rel := filepath.ToSlash(target)
 		if r, rErr := filepath.Rel(a.cfg.WorkspaceDir, target); rErr == nil && !strings.HasPrefix(r, "..") {
 			rel = filepath.ToSlash(r)
-		}
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), ".")
-		if ext == "" {
-			ext = "md"
 		}
 		rec := store.OutputRecord{
 			ID:        uuid.New(),
@@ -583,7 +702,7 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		if a.onOutput != nil {
 			a.onOutput(rec)
 		}
-		return map[string]any{"output_id": rec.ID, "path": target}, nil
+		return map[string]any{"output_id": rec.ID, "path": target, "format": ext}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -682,7 +801,7 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		return nil, err
 	}
 
-	toolsList := []tool.BaseTool{searchTool, listWSFilesTool, writeOutputTool, saveMemoryTool, calTool, skillTool, listHarnessTool}
+	toolsList := []tool.BaseTool{searchTool, readDocTool, listWSFilesTool, writeOutputTool, saveMemoryTool, calTool, skillTool, listHarnessTool}
 
 	if allowSelfExtend {
 		type harnessIn struct {
@@ -694,6 +813,21 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 				return nil, err
 			}
 			return map[string]any{"status": "staging", "plugin_id": p.ID, "name": p.Name, "message": "已提交至 Harness 审批中心，等待用户确认启用。"}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		type updateHarnessIn struct {
+			PluginID   string `json:"plugin_id" jsonschema:"required,description=已有模块 ID"`
+			PluginJSON string `json:"plugin_json" jsonschema:"required,description=更新后的完整 plugin.json 字符串"`
+		}
+		updateHarnessTool, err := utils.InferTool("update_harness_plugin", "对已有的 Harness 模块进行二次迭代编辑并自动升级版本号（保留历史快照支持回滚）", func(ctx context.Context, in updateHarnessIn) (any, error) {
+			p, err := a.harness.UpdatePlugin(ctx, in.PluginID, json.RawMessage(in.PluginJSON), true)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"plugin_id": p.ID, "version": p.Version, "message": "模块已迭代更新并保留历史版本快照"}, nil
 		})
 		if err != nil {
 			return nil, err
@@ -731,11 +865,11 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		if err != nil {
 			return nil, err
 		}
-		toolsList = append(toolsList, harnessTool, createSkillTool)
+		toolsList = append(toolsList, harnessTool, updateHarnessTool, createSkillTool)
 	}
 
 	if a.harness != nil {
-		toolsList = append(toolsList, a.harness.DynamicTools(ctx)...)
+		toolsList = append(toolsList, a.harness.DynamicTools(ctx, perm == PermFull)...)
 	}
 	return toolsList, nil
 }
@@ -783,4 +917,94 @@ func shortRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "..."
+}
+
+const createModeGuide = `【当前对话模式：创造模式（Plugin & Skill Studio）】
+你正在直接通过对话为用户构建或更新 Kairo 的功能模块（Harness Plugin）与自动化技能（Skill）。
+- 创建插件模块：调用 propose_harness_plugin，plugin_json 必须包含规范的 id（小写短横线）、name、description、icon、version（如 "1.0.0"）、sidebar_entry: true，以及 ui_schema（包含 view_type: "table_form"|"cards"|"timeline"|"dashboard"、columns[]、fields[]）和 actions[]（record_upsert 等）。
+- 修改已有插件：先用 list_harness_plugins 确认 id，再调用 update_harness_plugin。
+- 创建/更新技能：调用 create_or_update_skill，定义 slots 文件槽位与明确的 skill_md 指令。
+- 创建后向用户简要说明效果，提示其可直接在聊天卡片点击「批准并启用」或「立即查看」。`
+
+func (a *AgentService) buildAttachmentBlock(ctx context.Context, scopedFS *WorkspaceFS, attachments []ChatAttachment) string {
+	const maxTotalRunes = 12000
+	var b strings.Builder
+	remaining := maxTotalRunes
+	for _, att := range attachments {
+		if remaining <= 200 {
+			break
+		}
+		var absPath, title string
+		if strings.TrimSpace(att.DocID) != "" {
+			if uid, err := uuid.Parse(strings.TrimSpace(att.DocID)); err == nil {
+				if doc, err := a.store.GetDocumentByID(ctx, uid); err == nil {
+					absPath = filepath.Join(a.cfg.WorkspaceDir, doc.RelPath)
+					title = doc.Title
+				}
+			}
+		}
+		if absPath == "" && strings.TrimSpace(att.Path) != "" {
+			absPath = att.Path
+			title = att.Title
+			if title == "" {
+				title = filepath.Base(absPath)
+			}
+		}
+		if absPath == "" {
+			continue
+		}
+		safeAbs, err := scopedFS.ResolveReadPath(absPath)
+		if err != nil {
+			continue
+		}
+		md, err := vault.ToMarkdown(safeAbs)
+		if err != nil || strings.TrimSpace(md) == "" {
+			txt, _, extErr := vault.ExtractText(safeAbs)
+			if extErr != nil {
+				continue
+			}
+			md = txt
+		}
+		if title == "" {
+			title = filepath.Base(safeAbs)
+		}
+		runes := []rune(md)
+		truncated := false
+		if len(runes) > remaining {
+			md = string(runes[:remaining])
+			truncated = true
+			remaining = 0
+		} else {
+			remaining -= len(runes)
+		}
+		ref := att.DocID
+		if ref == "" {
+			ref = safeAbs
+		}
+		fmt.Fprintf(&b, "\n<attachment title=%q ref=%q format=\"markdown\">\n%s\n", title, ref, strings.TrimSpace(md))
+		if truncated {
+			b.WriteString("...[内容较长已截断，请调用 read_document(path_or_id, start_line, limit) 分页读取后续内容]\n")
+		}
+		b.WriteString("</attachment>\n")
+	}
+	return b.String()
+}
+
+func parseToolArtifact(toolName, rawJSON string) (kind, id, name string) {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
+		return "", "", ""
+	}
+	str := func(k string) string {
+		v, _ := m[k].(string)
+		return v
+	}
+	switch toolName {
+	case "propose_harness_plugin", "update_harness_plugin":
+		return "plugin", str("plugin_id"), str("name")
+	case "create_or_update_skill":
+		return "skill", str("skill_id"), str("name")
+	default:
+		return "", "", ""
+	}
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   PlusCircle,
   CalendarDays,
@@ -27,8 +27,9 @@ import {
   Mail,
   GitFork,
   Copy,
+  X,
 } from 'lucide-react'
-import { getWailsBridge } from '../lib/api'
+import { api, getWailsBridge, type SessionSearchHit } from '../lib/api'
 import { useAppStore, type NavTarget } from '../store/useAppStore'
 
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -59,6 +60,7 @@ export function Sidebar() {
     deleteChatSession,
     customGroups,
     addCustomGroup,
+    deleteChatGroup,
     setSpotlightOpen,
     setSettingsOpen,
     setWorkspaceModalOpen,
@@ -75,6 +77,37 @@ export function Sidebar() {
   const [renamingID, setRenamingID] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
   const [menuState, setMenuState] = useState<{ id: string; x: number; y: number; showMove?: boolean } | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchHits, setSearchHits] = useState<SessionSearchHit[]>([])
+  const [searching, setSearching] = useState(false)
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<{ name: string; count: number } | null>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (searchOpen) {
+      const id = setTimeout(() => searchInputRef.current?.focus(), 60)
+      return () => clearTimeout(id)
+    }
+  }, [searchOpen])
+
+  useEffect(() => {
+    const q = searchQuery.trim()
+    if (!q) {
+      setSearchHits([])
+      setSearching(false)
+      return
+    }
+    setSearching(true)
+    const t = setTimeout(() => {
+      api
+        .searchChatSessions(q)
+        .then((hits) => setSearchHits(Array.isArray(hits) ? hits : []))
+        .catch(() => setSearchHits([]))
+        .finally(() => setSearching(false))
+    }, 180)
+    return () => clearTimeout(t)
+  }, [searchQuery])
 
   const groupNames = useMemo(() => {
     const set = new Set<string>(customGroups)
@@ -116,10 +149,6 @@ export function Sidebar() {
       <div className="flex min-h-0 flex-1 flex-col">
         {/* Brand row */}
         <div className="mb-3 flex items-center gap-2 px-1.5">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--accent)] text-[12px] font-bold text-white">
-            K
-          </div>
-          <span className="text-[16px] font-semibold tracking-tight lowercase">kairo</span>
           <span className="rounded border border-[var(--border-hairline)] px-1.5 py-0.5 text-[9px] font-semibold tracking-wider text-[var(--text-secondary)]">
             HARNESS
           </span>
@@ -195,9 +224,18 @@ export function Sidebar() {
             <span>会话分组</span>
             <div className="flex items-center gap-0.5">
               <button
-                onClick={() => setSpotlightOpen(true)}
-                title="快速搜索 (Ctrl+K)"
-                className="rounded p-1 hover:bg-black/[0.06] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08]"
+                onClick={() => {
+                  if (searchOpen) {
+                    setSearchOpen(false)
+                    setSearchQuery('')
+                  } else {
+                    setSearchOpen(true)
+                  }
+                }}
+                title="搜索会话与消息内容"
+                className={`rounded p-1 transition hover:bg-black/[0.06] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08] ${
+                  searchOpen ? 'bg-black/[0.06] text-[var(--accent)] dark:bg-white/[0.09]' : ''
+                }`}
               >
                 <Search className="h-3.5 w-3.5" />
               </button>
@@ -208,6 +246,40 @@ export function Sidebar() {
               >
                 <FolderPlus className="h-3.5 w-3.5" />
               </button>
+            </div>
+          </div>
+
+          {/* Smooth Figure-4 Session Search Drawer */}
+          <div
+            className={`origin-top overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              searchOpen ? 'mb-2 max-h-12 opacity-100 scale-y-100' : 'pointer-events-none mb-0 max-h-0 opacity-0 scale-y-95'
+            }`}
+          >
+            <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 shadow-2xs focus-within:border-[var(--accent)]/60">
+              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+              <input
+                ref={searchInputRef}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSearchOpen(false)
+                    setSearchQuery('')
+                  }
+                }}
+                placeholder="搜索会话名或对话词汇..."
+                className="w-full bg-transparent text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]/70"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  title="清空搜索"
+                  className="rounded p-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -234,29 +306,90 @@ export function Sidebar() {
           )}
 
           <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-            {groupNames.map((gName) => {
-              const groupSessions = chatSessions.filter((c) => (c.group_name || '默认分组') === gName)
-              const isCollapsed = collapsedGroups[gName]
-              return (
-                <div key={gName}>
-                  <div className="group flex items-center justify-between rounded-md px-1.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]">
-                    <button
-                      onClick={() => setCollapsedGroups({ ...collapsedGroups, [gName]: !isCollapsed })}
-                      className="flex flex-1 items-center gap-1.5 text-left"
-                    >
-                      {isCollapsed ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                      <Folder className="h-3.5 w-3.5 opacity-80" />
-                      <span className="truncate font-medium text-[var(--text-primary)]/90">{gName}</span>
-                      <span className="tabular-nums text-[10px] opacity-60">{groupSessions.length}</span>
-                    </button>
-                    <button
-                      onClick={() => void newChatSession(gName)}
-                      title={`在「${gName}」新建会话`}
-                      className="hidden rounded p-0.5 hover:text-[var(--accent)] group-hover:block"
-                    >
-                      <PlusCircle className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+            {searchOpen && searchQuery.trim() ? (
+              <div className="space-y-1">
+                {searching && (
+                  <div className="px-2 py-3 text-center text-[11.5px] text-[var(--text-secondary)]">检索会话与消息中...</div>
+                )}
+                {!searching && searchHits.length === 0 && (
+                  <div className="px-2 py-4 text-center text-[11.5px] text-[var(--text-secondary)]">未找到匹配会话或消息内容</div>
+                )}
+                {!searching &&
+                  searchHits
+                    .filter((hit) => hit && hit.session_id)
+                    .map((hit) => {
+                      const selected = activeNav === 'chat' && activeSessionID === hit.session_id
+                      const kind = hit.match_kind || (hit.snippet ? 'message' : 'title')
+                      return (
+                        <button
+                          key={hit.session_id}
+                          type="button"
+                          onClick={() => setActiveSessionID(hit.session_id)}
+                          className={`block w-full rounded-xl px-2.5 py-2 text-left transition ${
+                            selected
+                              ? 'bg-black/[0.06] text-[var(--text-primary)] dark:bg-white/[0.09]'
+                              : 'text-[var(--text-secondary)] hover:bg-black/[0.04] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">{hit.title || '未命名会话'}</span>
+                            <span className="shrink-0 rounded bg-black/[0.06] px-1 py-0.5 text-[9.5px] text-[var(--text-secondary)] dark:bg-white/10">
+                              {kind === 'message' ? '对话内容' : '会话名'}
+                            </span>
+                          </div>
+                          {hit.group_name && (
+                            <div className="mt-0.5 truncate text-[10px] text-[var(--text-secondary)]/75">{hit.group_name}</div>
+                          )}
+                          {hit.snippet && (
+                            <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                              {hit.snippet}
+                            </div>
+                          )}
+                        </button>
+                      )
+                    })}
+              </div>
+            ) : (
+              groupNames.map((gName) => {
+                const groupSessions = chatSessions.filter((c) => (c.group_name || '默认分组') === gName)
+                const isCollapsed = collapsedGroups[gName]
+                return (
+                  <div key={gName}>
+                    <div className="group flex items-center justify-between rounded-md px-1.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]">
+                      <button
+                        onClick={() => setCollapsedGroups({ ...collapsedGroups, [gName]: !isCollapsed })}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        {isCollapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
+                        <Folder className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                        <span className="truncate font-medium text-[var(--text-primary)]/90">{gName}</span>
+                        <span className="tabular-nums text-[10px] opacity-60">{groupSessions.length}</span>
+                      </button>
+                      <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                        <button
+                          onClick={() => void newChatSession(gName)}
+                          title={`在「${gName}」新建会话`}
+                          className="rounded p-0.5 hover:text-[var(--accent)]"
+                        >
+                          <PlusCircle className="h-3.5 w-3.5" />
+                        </button>
+                        {gName !== '默认分组' && (
+                          <button
+                            onClick={() => {
+                              if (groupSessions.length === 0) {
+                                void deleteChatGroup(gName)
+                              } else {
+                                setConfirmDeleteGroup({ name: gName, count: groupSessions.length })
+                              }
+                            }}
+                            title={`删除分组「${gName}」`}
+                            className="rounded p-0.5 hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
 
                   {!isCollapsed && (
                     <div className="mt-0.5 space-y-0.5 pl-4">
@@ -324,9 +457,10 @@ export function Sidebar() {
                       })}
                     </div>
                   )}
-                </div>
-              )
-            })}
+                  </div>
+                )
+              })
+            )}
           </div>
         </div>
       </div>
@@ -476,6 +610,46 @@ export function Sidebar() {
             <Trash2 className="h-3.5 w-3.5" />
             <span>删除会话</span>
           </button>
+        </div>
+      )}
+
+      {/* Group Delete Confirmation Modal */}
+      {confirmDeleteGroup && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+          onClick={() => setConfirmDeleteGroup(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-float)]"
+          >
+            <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+              删除分组「{confirmDeleteGroup.name}」
+            </h3>
+            <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+              检测到该分组下有 <span className="font-semibold text-[var(--text-primary)]">{confirmDeleteGroup.count}</span> 条会话记录。是否彻底删除该分组及其内部全部会话与聊天记录？（此操作不可恢复）
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteGroup(null)}
+                className="rounded-xl border border-[var(--border-hairline)] px-3.5 py-1.5 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const g = confirmDeleteGroup.name
+                  setConfirmDeleteGroup(null)
+                  void deleteChatGroup(g)
+                }}
+                className="rounded-xl bg-red-500 px-3.5 py-1.5 text-[12.5px] font-medium text-white shadow-xs transition hover:bg-red-600"
+              >
+                彻底删除
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </aside>

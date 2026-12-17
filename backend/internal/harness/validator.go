@@ -23,14 +23,25 @@ var allowedUIBlocks = map[string]bool{
 	"action_bar":    true,
 }
 
-// ValidateSpec enforces structural and safety rules before a plugin enters staging or active state.
-func ValidateSpec(spec *PluginSpec) error {
+type QualityReport struct {
+	Score    int      `json:"score"`
+	Warnings []string `json:"warnings"`
+	Errors   []string `json:"errors"`
+}
+
+// ValidateWithReport checks structural, security, and UX completeness of a Harness plugin.
+func ValidateWithReport(spec *PluginSpec) QualityReport {
+	rep := QualityReport{Score: 100, Warnings: []string{}, Errors: []string{}}
 	spec.ID = strings.TrimSpace(strings.ToLower(spec.ID))
 	if !validPluginIDRe.MatchString(spec.ID) {
-		return fmt.Errorf("invalid plugin id %q: use lowercase alphanumeric and hyphens (2-49 chars)", spec.ID)
+		rep.Errors = append(rep.Errors, fmt.Sprintf("invalid plugin id %q: use lowercase alphanumeric and hyphens (2-49 chars)", spec.ID))
 	}
 	if strings.TrimSpace(spec.Name) == "" {
-		return fmt.Errorf("plugin name is required")
+		rep.Errors = append(rep.Errors, "plugin name is required")
+	}
+	if strings.TrimSpace(spec.Description) == "" {
+		rep.Warnings = append(rep.Warnings, "建议补充模块描述以便检索与维护")
+		rep.Score -= 5
 	}
 	if spec.Version == "" {
 		spec.Version = "1.0.0"
@@ -40,17 +51,43 @@ func ValidateSpec(spec *PluginSpec) error {
 	}
 	for _, perm := range spec.Permissions {
 		if !allowedPermissions[perm] {
-			return fmt.Errorf("unsupported permission %q", perm)
+			rep.Errors = append(rep.Errors, fmt.Sprintf("unsupported permission %q", perm))
+		}
+		if perm == "script:exec" {
+			rep.Warnings = append(rep.Warnings, "包含 script:exec 本地脚本执行权限，审批前请确认命令安全")
+			rep.Score -= 10
 		}
 	}
-	for _, blk := range spec.UISchema {
+	if len(spec.UISchema) == 0 {
+		rep.Warnings = append(rep.Warnings, "未定义 ui_schema 视图块，侧边栏将无法渲染界面")
+		rep.Score -= 20
+	}
+	for idx, blk := range spec.UISchema {
 		if !allowedUIBlocks[blk.Type] {
-			return fmt.Errorf("unsupported UI block type %q", blk.Type)
+			rep.Errors = append(rep.Errors, fmt.Sprintf("unsupported UI block type %q", blk.Type))
+			continue
+		}
+		switch blk.Type {
+		case "data_table":
+			if len(blk.Columns) == 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("UI 块 #%d (data_table) 缺少 columns 列定义", idx+1))
+				rep.Score -= 10
+			}
+		case "record_form":
+			if len(blk.Fields) == 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("UI 块 #%d (record_form) 缺少 fields 表单字段", idx+1))
+				rep.Score -= 10
+			}
+		case "kpi_grid":
+			if len(blk.Metrics) == 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("UI 块 #%d (kpi_grid) 缺少 metrics 指标", idx+1))
+				rep.Score -= 5
+			}
 		}
 	}
 	for _, act := range spec.Actions {
 		if strings.TrimSpace(act.Name) == "" {
-			return fmt.Errorf("action name cannot be empty")
+			rep.Errors = append(rep.Errors, "action name cannot be empty")
 		}
 		if act.Type == "script" {
 			hasPerm := false
@@ -61,14 +98,28 @@ func ValidateSpec(spec *PluginSpec) error {
 				}
 			}
 			if !hasPerm {
-				return fmt.Errorf("script action %q requires permission script:exec", act.Name)
+				rep.Errors = append(rep.Errors, fmt.Sprintf("script action %q requires permission script:exec", act.Name))
 			}
 			for _, arg := range act.Command {
 				if strings.Contains(arg, "..") {
-					return fmt.Errorf("script argument %q cannot contain '..'", arg)
+					rep.Errors = append(rep.Errors, fmt.Sprintf("script argument %q cannot contain '..'", arg))
 				}
 			}
 		}
+	}
+	if len(rep.Errors) > 0 {
+		rep.Score = 0
+	} else if rep.Score < 0 {
+		rep.Score = 0
+	}
+	return rep
+}
+
+// ValidateSpec enforces structural and safety rules before a plugin enters staging or active state.
+func ValidateSpec(spec *PluginSpec) error {
+	rep := ValidateWithReport(spec)
+	if len(rep.Errors) > 0 {
+		return fmt.Errorf("%s", strings.Join(rep.Errors, "; "))
 	}
 	return nil
 }

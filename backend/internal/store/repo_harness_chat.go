@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -199,6 +200,99 @@ func (s *Store) UpdateChatSession(ctx context.Context, id uuid.UUID, title, grou
 func (s *Store) DeleteChatSession(ctx context.Context, id uuid.UUID) error {
 	_, err := s.Pool.Exec(ctx, `DELETE FROM chat_sessions WHERE id = $1`, id)
 	return err
+}
+
+// DeleteChatGroup permanently deletes every session (and its messages) in a group.
+func (s *Store) DeleteChatGroup(ctx context.Context, groupName string) (int64, error) {
+	tag, err := s.Pool.Exec(ctx, `DELETE FROM chat_sessions WHERE group_name = $1`, groupName)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// SearchChatSessions matches session titles and message content (case-insensitive).
+func (s *Store) SearchChatSessions(ctx context.Context, q string, limit int) ([]SessionSearchHit, error) {
+	q = strings.TrimSpace(q)
+	out := make([]SessionSearchHit, 0)
+	if q == "" {
+		return out, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	like := "%" + q + "%"
+	rows, err := s.Pool.Query(ctx, `
+		SELECT s.id::text, s.title, s.group_name,
+			COALESCE((
+				SELECT m.content FROM chat_messages m
+				WHERE m.session_id = s.id AND m.content ILIKE $1
+				ORDER BY m.id DESC LIMIT 1
+			), '')
+		FROM chat_sessions s
+		WHERE s.title ILIKE $1
+		   OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.session_id = s.id AND m.content ILIKE $1)
+		ORDER BY s.pinned DESC, s.updated_at DESC
+		LIMIT $2
+	`, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h SessionSearchHit
+		var content string
+		if err := rows.Scan(&h.SessionID, &h.Title, &h.GroupName, &content); err != nil {
+			return nil, err
+		}
+		if content != "" {
+			h.MatchKind = "message"
+			h.Snippet = snippetAround(content, q, 28)
+		} else {
+			h.MatchKind = "title"
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// snippetAround returns a short window of text centered on the first match of q.
+func snippetAround(text, q string, radius int) string {
+	if text == "" {
+		return ""
+	}
+	runes := []rune(strings.ReplaceAll(text, "\n", " "))
+	lowerRunes := []rune(strings.ToLower(string(runes)))
+	qr := []rune(strings.ToLower(q))
+	idx := -1
+	for i := 0; i+len(qr) <= len(lowerRunes); i++ {
+		if string(lowerRunes[i:i+len(qr)]) == string(qr) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		if len(runes) > radius*2 {
+			return string(runes[:radius*2]) + "…"
+		}
+		return string(runes)
+	}
+	start := idx - radius
+	if start < 0 {
+		start = 0
+	}
+	end := idx + len(qr) + radius
+	if end > len(runes) {
+		end = len(runes)
+	}
+	prefix, suffix := "", ""
+	if start > 0 {
+		prefix = "…"
+	}
+	if end < len(runes) {
+		suffix = "…"
+	}
+	return prefix + string(runes[start:end]) + suffix
 }
 
 func (s *Store) ForkChatSession(ctx context.Context, srcID uuid.UUID) (*ChatSession, error) {

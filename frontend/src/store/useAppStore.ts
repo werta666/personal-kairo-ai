@@ -65,6 +65,7 @@ interface AppState {
   setWorkspaceModalOpen: (open: boolean) => void
   setActiveWorkspaceID: (id: string) => void
   addCustomGroup: (name: string) => void
+  deleteChatGroup: (groupName: string) => Promise<void>
   openMemoryNote: (relPath: string) => void
   openOutput: (id: string) => void
   setSpotlightOpen: (open: boolean) => void
@@ -138,6 +139,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       customGroups: s.customGroups.includes(clean) ? s.customGroups : [...s.customGroups, clean],
     }))
+  },
+  deleteChatGroup: async (groupName) => {
+    const clean = groupName.trim()
+    if (!clean || clean === '默认分组') return
+    await api.deleteChatGroup(clean).catch(() => {})
+    set((s) => {
+      const nextSessions = s.chatSessions.filter((c) => (c.group_name || '默认分组') !== clean)
+      const stillActive = nextSessions.some((c) => c.id === s.activeSessionID)
+      return {
+        customGroups: s.customGroups.filter((g) => g !== clean),
+        chatSessions: nextSessions,
+        activeSessionID: stillActive ? s.activeSessionID : (nextSessions[0]?.id ?? null),
+      }
+    })
   },
   openMemoryNote: (relPath) => set({ activeNav: 'vault', selectedMemoryPath: relPath }),
   openOutput: (id) => set({ activeNav: 'outputs', selectedOutputId: id }),
@@ -334,6 +349,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     es.addEventListener('skill.run_finished', () => {
       void get().refreshSkills()
       void get().refreshOutputs()
+    })
+    es.addEventListener('skill.updated', () => {
+      void get().refreshSkills()
     })
     es.addEventListener('output.created', (e) => {
       const out = safeParse(e.data) as OutputRecord | null
