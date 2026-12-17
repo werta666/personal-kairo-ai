@@ -73,7 +73,8 @@ func checkToolPermission(mode, name, args string) (bool, string) {
 }
 
 // PermissionMiddleware returns an Eino tool middleware enforcing the permission mode.
-// Denied calls return a readable tool result (not an error) so the model can explain instead of crashing the run.
+// Denied calls and recoverable tool errors (such as out-of-workspace path probes)
+// return a readable tool result instead of crashing the agent run with NodeRunError.
 func PermissionMiddleware(mode string) compose.ToolMiddleware {
 	return compose.ToolMiddleware{
 		Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
@@ -81,7 +82,17 @@ func PermissionMiddleware(mode string) compose.ToolMiddleware {
 				if ok, reason := checkToolPermission(mode, in.Name, in.Arguments); !ok {
 					return &compose.ToolOutput{Result: reason}, nil
 				}
-				return next(ctx, in)
+				out, err := next(ctx, in)
+				if err != nil && ctx.Err() == nil {
+					b, _ := json.Marshal(map[string]any{
+						"ok":    false,
+						"tool":  in.Name,
+						"error": err.Error(),
+						"hint":  "请检查路径并改用当前工作区内的相对路径，或调用 list_workspace_files / search_vault。",
+					})
+					return &compose.ToolOutput{Result: string(b)}, nil
+				}
+				return out, err
 			}
 		},
 		Streamable: func(next compose.StreamableToolEndpoint) compose.StreamableToolEndpoint {

@@ -31,7 +31,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, type SessionSearchHit } from '../lib/api'
-import { useAppStore, type NavTarget } from '../store/useAppStore'
+import { folderGroupName, useAppStore, type NavTarget } from '../store/useAppStore'
 
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   Sparkles,
@@ -62,7 +62,8 @@ export function Sidebar() {
     updateSessionMeta,
     deleteChatSession,
     customGroups,
-    addCustomGroup,
+    workspaces,
+    addWorkspaceFolder,
     deleteChatGroup,
     setSpotlightOpen,
     setSettingsOpen,
@@ -72,8 +73,6 @@ export function Sidebar() {
   } = useAppStore()
 
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
-  const [creatingGroup, setCreatingGroup] = useState(false)
-  const [newGroupName, setNewGroupName] = useState('')
   const [renamingID, setRenamingID] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
   const [menuState, setMenuState] = useState<{ id: string; x: number; y: number; showMove?: boolean } | null>(null)
@@ -110,12 +109,22 @@ export function Sidebar() {
   }, [searchQuery])
 
   const groupNames = useMemo(() => {
-    const set = new Set<string>(customGroups)
-    for (const cs of chatSessions) {
-      set.add(cs.group_name || '默认分组')
+    const set = new Set<string>()
+    for (const w of workspaces) {
+      if (w.id !== 'default') {
+        const g = folderGroupName(w.output_dir) || w.name
+        if (g) set.add(g)
+      }
     }
+    for (const g of customGroups) {
+      if (g !== '默认分组') set.add(g)
+    }
+    for (const cs of chatSessions) {
+      if (cs.group_name && cs.group_name !== '默认分组') set.add(cs.group_name)
+    }
+    set.add('默认分组')
     return Array.from(set)
-  }, [customGroups, chatSessions])
+  }, [workspaces, customGroups, chatSessions])
 
   useEffect(() => {
     if (!menuState) return
@@ -221,10 +230,10 @@ export function Sidebar() {
           })}
         </div>
 
-        {/* Grouped Sessions Section */}
+        {/* Workspaces & Sessions Section (matching Figure 2) */}
         <div className="mt-4 flex min-h-0 flex-1 flex-col border-t border-[var(--border-hairline)] pt-3">
           <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-medium text-[var(--text-secondary)]">
-            <span>会话分组</span>
+            <span>工作区</span>
             <div className="flex items-center gap-0.5">
               <button
                 onClick={() => {
@@ -243,8 +252,8 @@ export function Sidebar() {
                 <Search className="h-3.5 w-3.5" />
               </button>
               <button
-                onClick={() => setCreatingGroup(!creatingGroup)}
-                title="新建会话分组"
+                onClick={() => void addWorkspaceFolder(false)}
+                title="添加工作区文件夹"
                 className="rounded p-1 hover:bg-black/[0.06] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08]"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
@@ -285,28 +294,6 @@ export function Sidebar() {
               )}
             </div>
           </div>
-
-          {creatingGroup && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                if (newGroupName.trim()) {
-                  addCustomGroup(newGroupName.trim())
-                  setNewGroupName('')
-                  setCreatingGroup(false)
-                }
-              }}
-              className="mb-2 flex gap-1 px-1"
-            >
-              <input
-                autoFocus
-                value={newGroupName}
-                onChange={(e) => setNewGroupName(e.target.value)}
-                placeholder="输入分组名..."
-                className="apple-input w-full px-2 py-1 text-[11.5px]"
-              />
-            </form>
-          )}
 
           <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
             {searchOpen && searchQuery.trim() ? (
@@ -356,6 +343,7 @@ export function Sidebar() {
               groupNames.map((gName) => {
                 const groupSessions = chatSessions.filter((c) => (c.group_name || '默认分组') === gName)
                 const isCollapsed = collapsedGroups[gName]
+                const displayName = gName === '默认分组' ? '默认工作区' : gName
                 return (
                   <div key={gName}>
                     <div className="group flex items-center justify-between rounded-md px-1.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]">
@@ -365,13 +353,13 @@ export function Sidebar() {
                       >
                         {isCollapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
                         <Folder className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                        <span className="truncate font-medium text-[var(--text-primary)]/90">{gName}</span>
+                        <span className="truncate font-medium text-[var(--text-primary)]/90">{displayName}</span>
                         <span className="tabular-nums text-[10px] opacity-60">{groupSessions.length}</span>
                       </button>
                       <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
                         <button
                           onClick={() => void newChatSession(gName)}
-                          title={`在「${gName}」新建会话`}
+                          title={`在「${displayName}」新建会话`}
                           className="rounded p-0.5 hover:text-[var(--accent)]"
                         >
                           <PlusCircle className="h-3.5 w-3.5" />
@@ -385,7 +373,7 @@ export function Sidebar() {
                                 setConfirmDeleteGroup({ name: gName, count: groupSessions.length })
                               }
                             }}
-                            title={`删除分组「${gName}」`}
+                            title={`删除工作区「${displayName}」`}
                             className="rounded p-0.5 hover:text-red-400"
                           >
                             <Trash2 className="h-3.5 w-3.5" />

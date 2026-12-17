@@ -1134,12 +1134,13 @@ func NewRouter(d Deps) http.Handler {
 				writeErr(w, 400, err)
 				return
 			}
+			if in.ID == "default" {
+				writeErr(w, 400, fmt.Errorf("默认工作区不可修改，请新增自定义工作区"))
+				return
+			}
 			if strings.TrimSpace(in.Name) == "" {
 				writeErr(w, 400, fmt.Errorf("workspace name required"))
 				return
-			}
-			if in.ID == "default" {
-				in.IsDefault = true
 			}
 			if err := d.Store.UpsertWorkspace(r.Context(), &in); err != nil {
 				writeErr(w, 500, err)
@@ -1330,6 +1331,8 @@ func NewRouter(d Deps) http.Handler {
 				}
 			}
 		})
+
+		d.registerWorkspaceToolsRoutes(r)
 	})
 
 	return r

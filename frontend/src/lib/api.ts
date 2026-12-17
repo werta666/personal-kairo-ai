@@ -1,3 +1,51 @@
+export interface WsTreeEntry {
+  name: string
+  path: string
+  rel_path: string
+  is_dir: boolean
+  size: number
+  mod_time: string
+  ext: string
+}
+
+export interface WsFilePreview {
+  name: string
+  path: string
+  ext: string
+  size: number
+  is_binary: boolean
+  truncated: boolean
+  editable?: boolean
+  content: string
+}
+
+export interface GitFileChange {
+  path: string
+  status: string
+  staged: boolean
+}
+
+export interface GitCommitInfo {
+  hash: string
+  short_hash: string
+  subject: string
+  author: string
+  rel_time: string
+  refs: string[]
+}
+
+export interface GitStatusResponse {
+  is_repo: boolean
+  repo_root: string
+  branch: string
+  ahead: number
+  behind: number
+  branches: string[]
+  staged_changes: GitFileChange[]
+  changes: GitFileChange[]
+  commits: GitCommitInfo[]
+}
+
 export interface AppSettings {
   llm_base_url: string
   llm_api_key: string
@@ -785,4 +833,75 @@ export const api = {
       }
     }
   },
+
+  wsRoots: (workspaceID = '') =>
+    req<{ primary: string; roots: string[] }>(`/workspace-tools/roots?workspace_id=${encodeURIComponent(workspaceID)}`),
+  wsTree: (workspaceID = '', path = '') =>
+    req<{ root: string; path: string; entries: WsTreeEntry[] }>(
+      `/workspace-tools/tree?workspace_id=${encodeURIComponent(workspaceID)}&path=${encodeURIComponent(path)}`,
+    ),
+  wsPreview: (workspaceID = '', path: string) =>
+    req<WsFilePreview>(
+      `/workspace-tools/preview?workspace_id=${encodeURIComponent(workspaceID)}&path=${encodeURIComponent(path)}`,
+    ),
+  wsSaveFile: (workspace_id: string, path: string, content: string) =>
+    req<{ ok: boolean; path: string; size: number; mod_time: string }>('/workspace-tools/file', {
+      method: 'PUT',
+      body: JSON.stringify({ workspace_id, path, content }),
+    }),
+  termExec: (workspace_id: string, cwd: string, command: string) =>
+    req<{ cwd: string; exit_code: number; stdout: string; stderr: string; duration_ms?: number }>(
+      '/workspace-tools/terminal/exec',
+      { method: 'POST', body: JSON.stringify({ workspace_id, cwd, command }) },
+    ),
+  gitStatus: (workspaceID = '') =>
+    req<GitStatusResponse>(`/workspace-tools/git/status?workspace_id=${encodeURIComponent(workspaceID)}`),
+  gitDiff: (workspaceID = '', path: string, staged = false) =>
+    req<{ path: string; diff: string }>(
+      `/workspace-tools/git/diff?workspace_id=${encodeURIComponent(workspaceID)}&path=${encodeURIComponent(path)}${staged ? '&staged=true' : ''}`,
+    ),
+  gitStage: (workspace_id: string, path = '', all = false) =>
+    req<{ ok: boolean; staged_changes?: GitFileChange[]; changes?: GitFileChange[]; output?: string }>(
+      '/workspace-tools/git/stage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ workspace_id, path, all }),
+      },
+    ),
+  gitUnstage: (workspace_id: string, path = '', all = false) =>
+    req<{ ok: boolean; staged_changes?: GitFileChange[]; changes?: GitFileChange[]; output?: string }>(
+      '/workspace-tools/git/unstage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ workspace_id, path, all }),
+      },
+    ),
+  gitDiscard: (workspace_id: string, path = '', all = false, untracked = false) =>
+    req<{ ok: boolean; staged_changes?: GitFileChange[]; changes?: GitFileChange[]; output?: string }>(
+      '/workspace-tools/git/discard',
+      {
+        method: 'POST',
+        body: JSON.stringify({ workspace_id, path, all, untracked }),
+      },
+    ),
+  gitCommit: (workspace_id: string, message: string, stage_all = true) =>
+    req<{ ok: boolean; output: string }>('/workspace-tools/git/commit', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_id, message, stage_all }),
+    }),
+  gitPull: (workspace_id: string) =>
+    req<{ ok: boolean; output: string }>('/workspace-tools/git/pull', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_id }),
+    }),
+  gitPush: (workspace_id: string) =>
+    req<{ ok: boolean; output: string }>('/workspace-tools/git/push', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_id }),
+    }),
+  gitCheckout: (workspace_id: string, branch: string) =>
+    req<{ ok: boolean; output: string }>('/workspace-tools/git/checkout', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_id, branch }),
+    }),
 }

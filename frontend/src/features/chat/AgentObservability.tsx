@@ -31,16 +31,16 @@ type TipRow = { label: string; value: ReactNode }
 // Hover card above a bar segment (pure CSS hover via .group > .kairo-tip).
 function HoverTip({ rows, footer }: { rows: TipRow[]; footer: string }) {
   return (
-    <div className="kairo-tip absolute bottom-full left-1/2 z-40 mb-2.5 w-64 rounded-2xl border border-white/10 bg-[#1c1c1f] p-3.5 text-left shadow-[0_8px_22px_rgba(0,0,0,0.4)]">
+    <div className="kairo-tip absolute bottom-full left-1/2 z-40 mb-2.5 w-64 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 p-3.5 text-left shadow-[var(--shadow-float)] backdrop-blur-md">
       <div className="space-y-2">
         {rows.map((r) => (
           <div key={r.label} className="flex items-center justify-between gap-3 text-[12px]">
-            <span className="text-zinc-400">{r.label}</span>
-            <span className="font-semibold text-zinc-100 tabular-nums">{r.value}</span>
+            <span className="text-[var(--text-secondary)]">{r.label}</span>
+            <span className="font-semibold text-[var(--text-primary)] tabular-nums">{r.value}</span>
           </div>
         ))}
       </div>
-      <div className="mt-2.5 border-t border-white/10 pt-2 text-right text-[11px] text-zinc-500">{footer}</div>
+      <div className="mt-2.5 border-t border-[var(--border-hairline)] pt-2 text-right text-[11px] text-[var(--text-secondary)]">{footer}</div>
     </div>
   )
 }

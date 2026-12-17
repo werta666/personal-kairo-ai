@@ -41,9 +41,10 @@ import {
   type SessionTelemetrySummary,
   type SourceRef,
 } from '../../lib/api'
-import { useAppStore } from '../../store/useAppStore'
+import { folderGroupName, useAppStore } from '../../store/useAppStore'
 import { ReasoningSlider } from '../../components/ReasoningSlider'
 import { AgentObservabilityPanel, AgentTelemetryBar, type ObsTab } from './AgentObservability'
+import { WorkspaceInspector } from './WorkspaceInspector'
 import { OutputFileCard, UserAttachmentCards, parseUserMessageContent } from './ChatCards'
 import { OutputPreviewModal } from './OutputPreviewModal'
 import { SourcePreviewModal } from './SourcePreviewModal'
@@ -94,11 +95,15 @@ const WARM_QUOTES = [
 export function ChatHomeView() {
   const {
     activeSessionID,
+    chatSessions,
     setActiveSessionID,
     workspaces,
     activeWorkspaceID,
     setActiveWorkspaceID,
     setWorkspaceModalOpen,
+    addWorkspaceFolder,
+    addCustomGroup,
+    updateSessionMeta,
     providers,
     activeProviderID,
     activeModelID,
@@ -319,13 +324,22 @@ export function ChatHomeView() {
     const raw = (textOverride ?? input).trim()
     if (!raw || streaming) return
 
+    const customGroup = activeWs && activeWs.id !== 'default' ? folderGroupName(activeWs.output_dir) : ''
     let sid = activeSessionID
     if (!sid) {
       const title = raw.length > 18 ? raw.slice(0, 18) + '...' : raw
-      const created = await api.createChatSession(title, '默认分组', activeWorkspaceID || 'default')
+      const targetGroup = customGroup || '默认分组'
+      if (customGroup) addCustomGroup(customGroup)
+      const created = await api.createChatSession(title, targetGroup, activeWorkspaceID || 'default')
       sid = created.id
       setActiveSessionID(sid)
       await refreshChatSessions()
+    } else if (customGroup) {
+      const curSess = chatSessions.find((c) => c.id === sid)
+      if (curSess && (!curSess.group_name || curSess.group_name === '默认分组')) {
+        addCustomGroup(customGroup)
+        void updateSessionMeta(sid, { group_name: customGroup, workspace_id: activeWorkspaceID || 'default' })
+      }
     }
 
     const attachedImages = [...images]
@@ -744,15 +758,18 @@ export function ChatHomeView() {
                 type="button"
                 onClick={() => {
                   setActiveWorkspaceID(w.id)
+                  if (activeSessionID) {
+                    void updateSessionMeta(activeSessionID, { workspace_id: w.id })
+                  }
                   setWsDropdownOpen(false)
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--bg-subtle)]"
               >
                 <div className="min-w-0">
                   <div className="truncate font-medium text-[var(--text-primary)]">{w.name}</div>
-                  <div className="truncate text-[10.5px] text-[var(--text-secondary)]">
-                    产出目录：{w.output_dir || '默认 workspace/outputs'}
-                  </div>
+                  {w.id !== 'default' && w.output_dir && (
+                    <div className="truncate font-mono text-[10.5px] text-[var(--text-secondary)]">{w.output_dir}</div>
+                  )}
                 </div>
                 {w.id === activeWorkspaceID && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
               </button>
@@ -762,12 +779,22 @@ export function ChatHomeView() {
               type="button"
               onClick={() => {
                 setWsDropdownOpen(false)
-                setWorkspaceModalOpen(true)
+                void addWorkspaceFolder(true)
               }}
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
             >
               <FolderOutput className="h-3.5 w-3.5" />
-              配置产出文件夹目录...
+              添加工作区文件夹...
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setWsDropdownOpen(false)
+                setWorkspaceModalOpen(true)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            >
+              管理自定义工作区...
             </button>
           </div>
         )}
@@ -1567,54 +1594,8 @@ export function ChatHomeView() {
         </aside>
       )}
 
-      {/* Optional collapsible right workspace inspector */}
-      {inspectorOpen && (
-        <aside className="flex h-full w-[280px] shrink-0 flex-col gap-4 overflow-y-auto border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
-          <div className="text-[13px] font-semibold">工作区速览</div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-              <span className="flex items-center gap-1"><CalendarClock className="h-3.5 w-3.5" /> 待办提醒</span>
-              <button onClick={() => setActiveNav('calendar')} className="text-[var(--accent)]">全部</button>
-            </div>
-            {events.filter((e) => e.status === 'active').slice(0, 3).map((ev) => (
-              <div key={ev.id} className="rounded-lg bg-[var(--bg-canvas)] px-2.5 py-2 text-[12px]">
-                <div className="truncate font-medium">{ev.title}</div>
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-              <span className="flex items-center gap-1"><Workflow className="h-3.5 w-3.5" /> 技能收集</span>
-              <button onClick={() => setActiveNav('skills')} className="text-[var(--accent)]">管理</button>
-            </div>
-            {skills.slice(0, 3).map((sv) => (
-              <div key={sv.skill.id} className="flex items-center justify-between rounded-lg bg-[var(--bg-canvas)] px-2.5 py-2 text-[12px]">
-                <span className="truncate">{sv.skill.name}</span>
-                <span className="tabular-nums text-[11px] text-[var(--text-secondary)]">{sv.filled_count}/{sv.total_required}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-              <span className="flex items-center gap-1"><FileOutput className="h-3.5 w-3.5" /> 最新产出</span>
-              <button onClick={() => setActiveNav('outputs')} className="text-[var(--accent)]">查看</button>
-            </div>
-            {outputs.slice(0, 3).map((o) => (
-              <button
-                key={o.id}
-                onClick={() => openOutput(o.id)}
-                className="w-full rounded-lg bg-[var(--bg-canvas)] px-2.5 py-2 text-left text-[12px] hover:text-[var(--accent)]"
-              >
-                <div className="truncate font-medium">{o.title}</div>
-              </button>
-            ))}
-            {outputs.length === 0 && <div className="text-[11px] text-[var(--text-secondary)]">暂无产出报表</div>}
-          </div>
-        </aside>
-      )}
+      {/* Optional collapsible right workspace inspector (Overview / Files / Git / Terminal) */}
+      {inspectorOpen && <WorkspaceInspector onClose={() => setInspectorOpen(false)} />}
 
       {/* 对话内产物预览弹窗：查看不再跳转到产出区 */}
       <OutputPreviewModal

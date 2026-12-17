@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import {
   api,
   getApiBase,
+  getWailsBridge,
   type AppSettings,
   type CalendarEvent,
   type ChatSession,
@@ -18,6 +19,14 @@ import {
   type WorkflowRun,
   type WorkspaceProfile,
 } from '../lib/api'
+
+// Extract the trailing folder segment (e.g. "E:\My code life\kairo\build\bin-win" -> "bin-win").
+export function folderGroupName(dirPath?: string | null): string {
+  const clean = (dirPath || '').trim().replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] || ''
+}
 
 export type NavTarget =
   | 'chat'
@@ -92,6 +101,7 @@ interface AppState {
   setWorkspaceModalOpen: (open: boolean) => void
   setActiveWorkspaceID: (id: string) => void
   addCustomGroup: (name: string) => void
+  addWorkspaceFolder: (bindCurrentSession?: boolean) => Promise<void>
   deleteChatGroup: (groupName: string) => Promise<void>
   openMemoryNote: (relPath: string) => void
   openOutput: (id: string) => void
@@ -150,7 +160,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeEffort: 'medium',
   workspaces: [],
   activeWorkspaceID: 'default',
-  customGroups: ['默认分组', '项目分析', '日常整理'],
+  customGroups: ['默认分组'],
   documents: [],
   vaultDirs: ['library', 'memory'],
   events: [],
@@ -183,17 +193,66 @@ export const useAppStore = create<AppState>((set, get) => ({
       customGroups: s.customGroups.includes(clean) ? s.customGroups : [...s.customGroups, clean],
     }))
   },
+  addWorkspaceFolder: async (bindCurrentSession = false) => {
+    const bridge = getWailsBridge()
+    if (!bridge?.PickDirectory) {
+      set({ workspaceModalOpen: true })
+      return
+    }
+    const dir = (await bridge.PickDirectory('选择工作区文件夹'))?.trim()
+    if (!dir) return
+    const groupName = folderGroupName(dir) || '自定义工作区'
+    const existing = get().workspaces.find(
+      (w) => w.id !== 'default' && w.output_dir.trim().toLowerCase() === dir.toLowerCase(),
+    )
+    const saved =
+      existing ||
+      (await api.saveWorkspace({
+        id: `ws-${Date.now().toString(36)}`,
+        name: groupName,
+        read_dirs: [],
+        output_dir: dir,
+        is_default: false,
+      }))
+    await get().refreshWorkspaces()
+    set((s) => ({
+      customGroups: s.customGroups.includes(groupName) ? s.customGroups : [groupName, ...s.customGroups],
+      activeWorkspaceID: saved.id,
+      activeNav: 'chat',
+      ...(bindCurrentSession ? {} : { activeSessionID: null }),
+    }))
+    const sid = get().activeSessionID
+    if (bindCurrentSession && sid) {
+      await get().updateSessionMeta(sid, { workspace_id: saved.id })
+    }
+    get().pushToast({
+      title: `已添加工作区：${saved.name}`,
+      body: `路径 ${dir} · 开始对话将归入「${groupName}」`,
+      kind: 'success',
+    })
+  },
   deleteChatGroup: async (groupName) => {
     const clean = groupName.trim()
     if (!clean || clean === '默认分组') return
     await api.deleteChatGroup(clean).catch(() => {})
+    const matchedWs = get().workspaces.filter(
+      (w) => w.id !== 'default' && (folderGroupName(w.output_dir) === clean || w.name === clean),
+    )
+    for (const w of matchedWs) {
+      await api.deleteWorkspace(w.id).catch(() => {})
+    }
+    if (matchedWs.length > 0) {
+      await get().refreshWorkspaces()
+    }
     set((s) => {
       const nextSessions = s.chatSessions.filter((c) => (c.group_name || '默认分组') !== clean)
       const stillActive = nextSessions.some((c) => c.id === s.activeSessionID)
+      const deletedActiveWs = matchedWs.some((w) => w.id === s.activeWorkspaceID)
       return {
         customGroups: s.customGroups.filter((g) => g !== clean),
         chatSessions: nextSessions,
         activeSessionID: stillActive ? s.activeSessionID : (nextSessions[0]?.id ?? null),
+        ...(deletedActiveWs ? { activeWorkspaceID: 'default' } : {}),
       }
     })
   },
@@ -215,7 +274,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeSessionID: id,
       activeNav: 'chat',
       unreadSessionIDs: id ? s.unreadSessionIDs.filter((u) => u !== id) : s.unreadSessionIDs,
-      ...(sess?.workspace_id ? { activeWorkspaceID: sess.workspace_id } : {}),
+      activeWorkspaceID: sess?.workspace_id || 'default',
     }))
   },
   forkChatSession: async (id) => {
@@ -254,11 +313,25 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   newChatSession: async (groupName = '默认分组') => {
     try {
-      const wsID = get().activeWorkspaceID || 'default'
+      let wsID = 'default'
+      if (groupName !== '默认分组') {
+        const matchedWs = get().workspaces.find(
+          (w) => w.id !== 'default' && (folderGroupName(w.output_dir) === groupName || w.name === groupName),
+        )
+        if (matchedWs) {
+          wsID = matchedWs.id
+        } else {
+          const peer = get().chatSessions.find(
+            (c) => c.group_name === groupName && c.workspace_id && c.workspace_id !== 'default',
+          )
+          if (peer) wsID = peer.workspace_id
+        }
+      }
       const created = await api.createChatSession('新会话', groupName, wsID)
       set((s) => ({
         chatSessions: [created, ...s.chatSessions],
         activeSessionID: created.id,
+        activeWorkspaceID: wsID,
         activeNav: 'chat',
       }))
       return created.id

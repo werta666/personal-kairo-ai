@@ -324,7 +324,11 @@ func (s *Store) EnsureDefaultWorkspace(ctx context.Context, workspaceDir string)
 	_, err := s.Pool.Exec(ctx, `
 		INSERT INTO workspaces (id, name, read_dirs, output_dir, is_default)
 		VALUES ('default', '默认工作区', $1, $2, true)
-		ON CONFLICT (id) DO NOTHING
+		ON CONFLICT (id) DO UPDATE
+		SET name = '默认工作区',
+		    read_dirs = EXCLUDED.read_dirs,
+		    output_dir = EXCLUDED.output_dir,
+		    is_default = true
 	`, readDirs, outputDir)
 	return err
 }
