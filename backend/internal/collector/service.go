@@ -35,12 +35,25 @@ type SkillManifest struct {
 }
 
 type SkillStatusView struct {
-	Skill       store.Skill       `json:"skill"`
-	ActiveBatch *store.SkillBatch `json:"active_batch"`
-	FilledCount int               `json:"filled_count"`
-	TotalReq    int               `json:"total_required"`
-	IsReady     bool              `json:"is_ready"`
-	Missing     []string          `json:"missing_labels"`
+	Skill               store.Skill          `json:"skill"`
+	ActiveBatch         *store.SkillBatch    `json:"active_batch"`
+	FilledCount         int                  `json:"filled_count"`
+	TotalReq            int                  `json:"total_required"`
+	IsReady             bool                 `json:"is_ready"`
+	Missing             []string             `json:"missing_labels"`
+	References          []store.SkillRefItem `json:"references"`
+	ScheduledRefCount   int                  `json:"scheduled_ref_count"`
+	ReportGroupRefCount int                  `json:"report_group_ref_count"`
+}
+
+// SkillInUseError is returned when deleting a Skill that is still referenced by schedules or report groups.
+type SkillInUseError struct {
+	SkillID string
+	Refs    []store.SkillRefItem
+}
+
+func (e *SkillInUseError) Error() string {
+	return fmt.Sprintf("该技能正被 %d 个定时任务或报表产出组引用，请先解绑后再删除", len(e.Refs))
 }
 
 type EventEmitter func(eventType string, payload any)
@@ -142,6 +155,12 @@ func (s *Service) SaveSkill(ctx context.Context, sk *store.Skill) (*store.Skill,
 	if sk.Output.Dir == "" {
 		sk.Output.Dir = "outputs/" + sk.ID
 	}
+	if sk.Slots == nil {
+		sk.Slots = []store.SkillSlotSpec{}
+	}
+	if sk.Workflow.Steps == nil {
+		sk.Workflow.Steps = []store.WorkflowStepSpec{}
+	}
 
 	dir := filepath.Join(s.workspaceDir, filepath.FromSlash(sk.DirPath))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -188,6 +207,10 @@ func (s *Service) SaveSkill(ctx context.Context, sk *store.Skill) (*store.Skill,
 }
 
 func (s *Service) DeleteSkill(ctx context.Context, id string) error {
+	refs, err := s.store.GetSkillReferences(ctx, id)
+	if err == nil && len(refs) > 0 {
+		return &SkillInUseError{SkillID: id, Refs: refs}
+	}
 	sk, err := s.store.GetSkill(ctx, id)
 	if err != nil {
 		return err
@@ -386,7 +409,21 @@ func (s *Service) ListSkillsWithStatus(ctx context.Context) (any, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, computeStatus(*sk, batch))
+		view := computeStatus(*sk, batch)
+		if refs, rErr := s.store.GetSkillReferences(ctx, sk.ID); rErr == nil {
+			view.References = refs
+			for _, ref := range refs {
+				switch ref.Kind {
+				case "scheduled_task", "calendar_event":
+					view.ScheduledRefCount++
+				case "report_group":
+					view.ReportGroupRefCount++
+				}
+			}
+		} else {
+			view.References = []store.SkillRefItem{}
+		}
+		out = append(out, view)
 	}
 	return out, nil
 }
@@ -574,6 +611,7 @@ func computeStatus(sk store.Skill, batch *store.SkillBatch) SkillStatusView {
 		Skill:       sk,
 		ActiveBatch: batch,
 		IsReady:     true,
+		Missing:     []string{},
 	}
 	for _, slot := range sk.Slots {
 		if !slot.Required {

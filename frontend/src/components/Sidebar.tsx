@@ -5,6 +5,8 @@ import {
   BookOpen,
   Workflow,
   FileOutput,
+  Timer,
+  FolderCheck,
   Puzzle,
   Sparkles,
   FileCheck2,
@@ -47,6 +49,8 @@ export function Sidebar() {
     plugins,
     skills,
     events,
+    schedules,
+    collections,
     outputs,
     chatSessions,
     activeSessionID,
@@ -123,12 +127,16 @@ export function Sidebar() {
   if (sidebarCollapsed) return null
 
   const activeEventsCount = events.filter((e) => e.status === 'active').length
+  const enabledSchedulesCount = schedules.filter((s) => s.enabled).length
+  const pendingCollectionsCount = collections.filter((c) => c.task.enabled && !c.is_complete).length
   const readySkillsCount = skills.filter((s) => s.is_ready).length
   const stagingPluginsCount = plugins.filter((p) => p.status === 'staging').length
   const dynamicPlugins = plugins.filter((p) => p.status === 'active' && p.sidebar_entry)
 
   const navItems: { id: NavTarget; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
     { id: 'calendar', label: '今日日历', icon: CalendarDays, badge: activeEventsCount || undefined },
+    { id: 'schedules', label: '定时任务', icon: Timer, badge: enabledSchedulesCount || undefined },
+    { id: 'collections', label: '文件收集', icon: FolderCheck, badge: pendingCollectionsCount || undefined },
     { id: 'vault', label: '资料与记忆', icon: BookOpen },
     { id: 'skills', label: '技能编排', icon: Workflow, badge: readySkillsCount || undefined },
     { id: 'outputs', label: '报表产出', icon: FileOutput, badge: outputs.length || undefined },

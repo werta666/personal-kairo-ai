@@ -41,6 +41,7 @@ var readOnlyTools = map[string]bool{
 	"list_workspace_files": true,
 	"read_document":        true,
 	"list_harness_plugins": true,
+	"ask_user":             true,
 	"skill":                true, // Eino skill middleware (loads SKILL.md)
 	"ls":                   true,
 	"read_file":            true,

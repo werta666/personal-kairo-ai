@@ -5,16 +5,30 @@ import {
   type AppSettings,
   type CalendarEvent,
   type ChatSession,
+  type CollectionTaskView,
   type DocumentItem,
   type HarnessPlugin,
   type LLMProvider,
+  type LiveSessionState,
   type OutputRecord,
+  type PendingInteraction,
+  type ReportGroup,
+  type ScheduledTask,
   type SkillStatusView,
   type WorkflowRun,
   type WorkspaceProfile,
 } from '../lib/api'
 
-export type NavTarget = 'chat' | 'calendar' | 'vault' | 'skills' | 'outputs' | 'harness-studio' | `plugin:${string}`
+export type NavTarget =
+  | 'chat'
+  | 'calendar'
+  | 'schedules'
+  | 'collections'
+  | 'vault'
+  | 'skills'
+  | 'outputs'
+  | 'harness-studio'
+  | `plugin:${string}`
 
 export interface ToastItem {
   id: string
@@ -24,6 +38,11 @@ export interface ToastItem {
   eventId?: string
   pluginId?: string
   outputId?: string
+  outputPath?: string
+  outputFormat?: string
+  outputFormats?: string[]
+  navTarget?: NavTarget
+  sessionId?: string
 }
 
 interface AppState {
@@ -48,7 +67,12 @@ interface AppState {
   activeWorkspaceID: string
   customGroups: string[]
   documents: DocumentItem[]
+  vaultDirs: string[]
   events: CalendarEvent[]
+  schedules: ScheduledTask[]
+  collections: CollectionTaskView[]
+  reportGroups: ReportGroup[]
+  preselectedCollectionForGroup: string | null
   skills: SkillStatusView[]
   runs: WorkflowRun[]
   outputs: OutputRecord[]
@@ -58,6 +82,9 @@ interface AppState {
   unreadSessionIDs: string[]
   toasts: ToastItem[]
   chatDraftPrompt: string | null
+  pendingInteractions: PendingInteraction[]
+  minimizedInteraction: boolean
+  liveSessions: Record<string, LiveSessionState>
 
   setActiveNav: (nav: NavTarget) => void
   setSidebarCollapsed: (collapsed: boolean) => void
@@ -68,7 +95,10 @@ interface AppState {
   deleteChatGroup: (groupName: string) => Promise<void>
   openMemoryNote: (relPath: string) => void
   openOutput: (id: string) => void
+  openReportGroupCreator: (collectionTaskID?: string | null) => void
   setSpotlightOpen: (open: boolean) => void
+  openInteractionModal: () => void
+  setMinimizedInteraction: (v: boolean) => void
   setSettingsOpen: (open: boolean) => void
   setTheme: (theme: 'light' | 'dark' | 'system') => void
   setActiveSessionID: (id: string | null) => void
@@ -87,7 +117,12 @@ interface AppState {
   refreshProviders: () => Promise<void>
   refreshWorkspaces: () => Promise<void>
   refreshVault: () => Promise<void>
+  refreshVaultDirs: () => Promise<void>
   refreshCalendar: () => Promise<void>
+  refreshSchedules: () => Promise<void>
+  refreshCollections: () => Promise<void>
+  refreshReportGroups: () => Promise<void>
+  refreshInteractions: () => Promise<void>
   refreshSkills: () => Promise<void>
   refreshOutputs: () => Promise<void>
   refreshHarness: () => Promise<void>
@@ -117,7 +152,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeWorkspaceID: 'default',
   customGroups: ['默认分组', '项目分析', '日常整理'],
   documents: [],
+  vaultDirs: ['library', 'memory'],
   events: [],
+  schedules: [],
+  collections: [],
+  reportGroups: [],
+  preselectedCollectionForGroup: null,
   skills: [],
   runs: [],
   outputs: [],
@@ -127,6 +167,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   unreadSessionIDs: [],
   toasts: [],
   chatDraftPrompt: null,
+  pendingInteractions: [],
+  minimizedInteraction: false,
+  liveSessions: {},
 
   setActiveNav: (nav) => set({ activeNav: nav }),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
@@ -156,7 +199,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   openMemoryNote: (relPath) => set({ activeNav: 'vault', selectedMemoryPath: relPath }),
   openOutput: (id) => set({ activeNav: 'outputs', selectedOutputId: id }),
+  openReportGroupCreator: (collectionTaskID = null) =>
+    set({ activeNav: 'outputs', selectedOutputId: null, preselectedCollectionForGroup: collectionTaskID }),
   setSpotlightOpen: (spotlightOpen) => set({ spotlightOpen }),
+  openInteractionModal: () => set({ minimizedInteraction: false }),
+  setMinimizedInteraction: (minimizedInteraction) => set({ minimizedInteraction }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setTheme: (theme) => {
     set({ theme })
@@ -254,17 +301,38 @@ export const useAppStore = create<AppState>((set, get) => ({
     applyTheme(get().theme)
     try {
       await getApiBase()
-      const [settings, providers, workspaces, documents, events, skills, runs, outputs, plugins, chatSessions] = await Promise.all([
+      const [
+        settings,
+        providers,
+        workspaces,
+        documents,
+        vaultDirs,
+        events,
+        schedules,
+        collections,
+        reportGroups,
+        skills,
+        runs,
+        outputs,
+        plugins,
+        chatSessions,
+        pendingInteractions,
+      ] = await Promise.all([
         api.getSettings().catch(() => null),
         api.listProviders().catch(() => []),
         api.listWorkspaces().catch(() => []),
         api.listDocuments().catch(() => []),
+        api.listVaultDirs().catch(() => ['library', 'memory']),
         api.listCalendar().catch(() => []),
+        api.listSchedules().catch(() => []),
+        api.listCollections().catch(() => []),
+        api.listReportGroups().catch(() => []),
         api.listSkills().catch(() => []),
         api.listRuns().catch(() => []),
         api.listOutputs().catch(() => []),
         api.listHarness().catch(() => []),
         api.listChatSessions().catch(() => []),
+        api.listInteractions().catch(() => []),
       ])
       const theme = (settings?.theme as 'light' | 'dark' | 'system') || 'dark'
       applyTheme(theme)
@@ -278,12 +346,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeEffort: settings?.reasoning_effort || 'medium',
         workspaces,
         documents,
+        vaultDirs,
         events,
+        schedules,
+        collections,
+        reportGroups,
         skills,
         runs,
         outputs,
         plugins,
         chatSessions,
+        pendingInteractions: Array.isArray(pendingInteractions) ? pendingInteractions : [],
         activeSessionID: get().activeSessionID ?? chatSessions[0]?.id ?? null,
         theme,
       })
@@ -304,9 +377,38 @@ export const useAppStore = create<AppState>((set, get) => ({
     const documents = await api.listDocuments().catch(() => get().documents)
     set({ documents })
   },
+  refreshVaultDirs: async () => {
+    const vaultDirs = await api.listVaultDirs().catch(() => get().vaultDirs)
+    set({ vaultDirs })
+  },
   refreshCalendar: async () => {
     const events = await api.listCalendar().catch(() => get().events)
     set({ events })
+  },
+  refreshSchedules: async () => {
+    const [schedules, skills] = await Promise.all([
+      api.listSchedules().catch(() => get().schedules),
+      api.listSkills().catch(() => get().skills),
+    ])
+    set({ schedules, skills })
+  },
+  refreshCollections: async () => {
+    const [collections, vaultDirs] = await Promise.all([
+      api.listCollections().catch(() => get().collections),
+      api.listVaultDirs().catch(() => get().vaultDirs),
+    ])
+    set({ collections, vaultDirs })
+  },
+  refreshReportGroups: async () => {
+    const [reportGroups, skills] = await Promise.all([
+      api.listReportGroups().catch(() => get().reportGroups),
+      api.listSkills().catch(() => get().skills),
+    ])
+    set({ reportGroups, skills })
+  },
+  refreshInteractions: async () => {
+    const pendingInteractions = await api.listInteractions().catch(() => get().pendingInteractions)
+    set({ pendingInteractions: Array.isArray(pendingInteractions) ? pendingInteractions : [] })
   },
   refreshSkills: async () => {
     const [skills, runs] = await Promise.all([
@@ -354,15 +456,116 @@ export const useAppStore = create<AppState>((set, get) => ({
       void get().refreshSkills()
     })
     es.addEventListener('output.created', (e) => {
-      const out = safeParse(e.data) as OutputRecord | null
+      const out = safeParse(e.data) as (OutputRecord & { silent?: boolean }) | null
       void get().refreshOutputs()
-      if (out?.title) {
+      if (out?.title && !out.silent) {
         get().pushToast({
           title: '报表已生成至产出区',
           body: out.title,
           kind: 'success',
           outputId: out.id,
+          outputPath: out.rel_path,
+          outputFormat: out.format,
+          outputFormats: out.formats,
         })
+      }
+    })
+    es.addEventListener('schedule.updated', () => {
+      void get().refreshSchedules()
+    })
+    es.addEventListener('collection.updated', () => {
+      void get().refreshCollections()
+    })
+    es.addEventListener('report_group.updated', () => {
+      void get().refreshReportGroups()
+    })
+    es.addEventListener('chat_sessions.updated', () => {
+      void get().refreshChatSessions()
+    })
+    es.addEventListener('interaction.required', (e) => {
+      const inter = safeParse(e.data) as PendingInteraction | null
+      if (!inter?.id) return
+      const state = get()
+      const viewingSame = state.activeNav === 'chat' && state.activeSessionID === inter.session_id
+      set((s) => ({
+        pendingInteractions: [...s.pendingInteractions.filter((x) => x.id !== inter.id), inter],
+        minimizedInteraction: viewingSame ? s.minimizedInteraction : false,
+      }))
+      void get().refreshReportGroups()
+    })
+    es.addEventListener('interaction.resolved', (e) => {
+      const data = safeParse(e.data) as { id?: string } | null
+      if (data?.id) {
+        set((s) => ({
+          pendingInteractions: s.pendingInteractions.filter((x) => x.id !== data.id),
+        }))
+      } else {
+        void get().refreshInteractions()
+      }
+      void get().refreshReportGroups()
+    })
+    es.addEventListener('session.live', (e) => {
+      const payload = safeParse(e.data) as {
+        session_id?: string
+        group_id?: string
+        group_name?: string
+        event?: { type: string; content?: string; tool?: string; duration_ms?: number }
+      } | null
+      const sid = payload?.session_id
+      const ev = payload?.event
+      if (!sid || !ev) return
+      set((s) => {
+        const prev: LiveSessionState = s.liveSessions[sid] || {
+          session_id: sid,
+          group_id: payload.group_id,
+          group_name: payload.group_name,
+          streaming: true,
+          status: 'thinking',
+          thinking_content: '',
+          live_content: '',
+          active_tools: [],
+        }
+        const next: LiveSessionState = {
+          ...prev,
+          active_tools: [...(prev.active_tools || [])],
+        }
+        if (ev.type === 'status' && ev.content) {
+          next.streaming = true
+          next.status = ev.content
+        } else if (ev.type === 'thinking' && ev.content) {
+          next.streaming = true
+          next.thinking_content += ev.content
+        } else if (ev.type === 'delta' && ev.content) {
+          next.streaming = true
+          next.live_content += ev.content
+        } else if (ev.type === 'tool_start' && ev.tool) {
+          next.streaming = true
+          next.active_tools.push({ name: ev.tool })
+        } else if (ev.type === 'tool_end' && ev.tool) {
+          const revIdx = [...next.active_tools].reverse().findIndex((t) => t.name === ev.tool && !t.done)
+          if (revIdx === -1) {
+            next.active_tools.push({ name: ev.tool, done: true, duration_ms: ev.duration_ms })
+          } else {
+            const idx = next.active_tools.length - 1 - revIdx
+            next.active_tools[idx] = { ...next.active_tools[idx], done: true, duration_ms: ev.duration_ms }
+          }
+        } else if (ev.type === 'done' || ev.type === 'error') {
+          next.streaming = false
+          next.status = ev.type === 'error' ? 'error' : 'idle'
+        }
+        return {
+          liveSessions: {
+            ...s.liveSessions,
+            [sid]: next,
+          },
+        }
+      })
+      if (ev.type === 'done') {
+        void Promise.all([
+          get().refreshOutputs(),
+          get().refreshReportGroups(),
+          get().refreshChatSessions(),
+        ])
       }
     })
     es.addEventListener('calendar.reminder', (e) => {
@@ -371,8 +574,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().pushToast({
         title: ev?.title || '工作提醒',
         body: ev?.message || ev?.notes || '到点处理任务了',
-        kind: 'warning',
+        kind: ev?.output_id ? 'success' : 'warning',
         eventId: ev?.id,
+        outputId: ev?.output_id,
+        outputPath: ev?.output_path,
+        outputFormat: ev?.output_format,
+        outputFormats: ev?.formats,
+        navTarget: ev?.nav_target,
       })
     })
     es.addEventListener('harness.staging_proposed', (e) => {

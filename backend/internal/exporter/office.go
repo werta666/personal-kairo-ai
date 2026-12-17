@@ -20,9 +20,9 @@ func MarkdownToHTML(title, markdown string) string {
 }
 
 // MarkdownToXLSX turns every Markdown table into a worksheet (inline strings, numbers kept numeric).
-// Content without any table becomes a single-column sheet of lines.
+// Preceding headings are sanitized into worksheet tab names; content without tables becomes a single sheet.
 func MarkdownToXLSX(markdown string) ([]byte, error) {
-	tables := parseMarkdownTables(markdown)
+	tables := parseMarkdownNamedTables(markdown)
 	if len(tables) == 0 {
 		var rows [][]string
 		for _, l := range strings.Split(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n") {
@@ -30,7 +30,10 @@ func MarkdownToXLSX(markdown string) ([]byte, error) {
 				rows = append(rows, []string{s})
 			}
 		}
-		tables = [][][]string{rows}
+		if len(rows) == 0 {
+			rows = [][]string{{"（空内容）"}}
+		}
+		tables = []namedTable{{name: "Sheet1", rows: rows}}
 	}
 
 	var buf bytes.Buffer
@@ -45,10 +48,12 @@ func MarkdownToXLSX(markdown string) ([]byte, error) {
 	}
 
 	var ctOverrides, wbSheets, wbRels strings.Builder
-	for i := range tables {
+	usedNames := map[string]int{}
+	for i, tbl := range tables {
 		n := i + 1
+		sheetName := uniqueSheetName(tbl.name, n, usedNames)
 		ctOverrides.WriteString(fmt.Sprintf(`<Override PartName="/xl/worksheets/sheet%d.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`, n))
-		wbSheets.WriteString(fmt.Sprintf(`<sheet name="Sheet%d" sheetId="%d" r:id="rId%d"/>`, n, n, n))
+		wbSheets.WriteString(fmt.Sprintf(`<sheet name="%s" sheetId="%d" r:id="rId%d"/>`, xmlEscape(sheetName), n, n))
 		wbRels.WriteString(fmt.Sprintf(`<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet%d.xml"/>`, n, n))
 	}
 
@@ -67,8 +72,8 @@ func MarkdownToXLSX(markdown string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	for i, rows := range tables {
-		if err := add(fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1), sheetXML(rows)); err != nil {
+	for i, tbl := range tables {
+		if err := add(fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1), sheetXML(tbl.rows)); err != nil {
 			return nil, err
 		}
 	}
@@ -107,18 +112,63 @@ func colName(i int) string {
 	return s
 }
 
-// parseMarkdownTables extracts GitHub-style pipe tables; separator rows are skipped.
-func parseMarkdownTables(md string) [][][]string {
-	var tables [][][]string
+type namedTable struct {
+	name string
+	rows [][]string
+}
+
+func uniqueSheetName(raw string, index int, used map[string]int) string {
+	clean := strings.Map(func(r rune) rune {
+		switch r {
+		case '\\', '/', '?', '*', '[', ']', ':', '\r', '\n', '\t':
+			return ' '
+		default:
+			return r
+		}
+	}, strings.TrimSpace(raw))
+	clean = strings.Join(strings.Fields(clean), " ")
+	if clean == "" {
+		clean = fmt.Sprintf("Sheet%d", index)
+	}
+	runes := []rune(clean)
+	if len(runes) > 31 {
+		clean = string(runes[:31])
+	}
+	lower := strings.ToLower(clean)
+	if count, ok := used[lower]; ok {
+		suffix := fmt.Sprintf("_%d", count+1)
+		maxBase := 31 - len([]rune(suffix))
+		baseRunes := []rune(clean)
+		if len(baseRunes) > maxBase {
+			baseRunes = baseRunes[:maxBase]
+		}
+		clean = string(baseRunes) + suffix
+		used[lower] = count + 1
+		used[strings.ToLower(clean)] = 1
+		return clean
+	}
+	used[lower] = 1
+	return clean
+}
+
+// parseMarkdownNamedTables extracts GitHub-style pipe tables along with the closest preceding heading.
+func parseMarkdownNamedTables(md string) []namedTable {
+	var tables []namedTable
 	var cur [][]string
+	curHeading := ""
 	flush := func() {
 		if len(cur) > 0 {
-			tables = append(tables, cur)
+			tables = append(tables, namedTable{name: curHeading, rows: cur})
 			cur = nil
 		}
 	}
 	for _, line := range strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n") {
 		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "#") {
+			flush()
+			curHeading = strings.TrimSpace(strings.TrimLeft(l, "#"))
+			continue
+		}
 		if !strings.HasPrefix(l, "|") {
 			flush()
 			continue

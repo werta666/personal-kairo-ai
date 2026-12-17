@@ -58,15 +58,27 @@ type ChatAttachment struct {
 	Title string `json:"title,omitempty"`
 }
 
+type AskUserRequest struct {
+	Title       string   `json:"title"`
+	Question    string   `json:"question"`
+	Options     []string `json:"options,omitempty"`
+	AllowCustom bool     `json:"allow_custom"`
+	Placeholder string   `json:"placeholder,omitempty"`
+}
+
 type ChatOptions struct {
-	WorkspaceID     string           `json:"workspace_id"`
-	ProviderID      string           `json:"provider_id"`
-	ModelID         string           `json:"model_id"`
-	ReasoningEffort string           `json:"reasoning_effort"`
-	Mode            string           `json:"mode,omitempty"`       // standard | retrieval | create
-	Permission      string           `json:"permission,omitempty"` // read_only | workspace | full
-	Images          []ChatImageInput `json:"images,omitempty"`
-	Attachments     []ChatAttachment `json:"attachments,omitempty"`
+	WorkspaceID               string                                                    `json:"workspace_id"`
+	ProviderID                string                                                    `json:"provider_id"`
+	ModelID                   string                                                    `json:"model_id"`
+	ReasoningEffort           string                                                    `json:"reasoning_effort"`
+	Mode                      string                                                    `json:"mode,omitempty"`       // standard | retrieval | create
+	Permission                string                                                    `json:"permission,omitempty"` // read_only | workspace | full
+	Images                    []ChatImageInput                                          `json:"images,omitempty"`
+	Attachments               []ChatAttachment                                          `json:"attachments,omitempty"`
+	ExtraInstruction          string                                                    `json:"-"`
+	AskUser                   func(ctx context.Context, req AskUserRequest) (string, error) `json:"-"`
+	OnTurnOutput              func(rec store.OutputRecord)                              `json:"-"`
+	SuppressGlobalOutputToast bool                                                      `json:"-"`
 }
 
 type StreamEvent struct {
@@ -167,7 +179,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 			return
 		}
 		turnOutputs[absPath] = true
-		a.registerAgentOutputFile(ctx, absPath)
+		a.registerAgentOutputFile(ctx, absPath, opts)
 	})
 	perm := NormalizePermission(opts.Permission)
 	if perm == PermFull {
@@ -272,7 +284,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		}
 	}
 
-	toolsList, err := a.buildTools(ctx, wsProfile, scopedFS, settings.HarnessAutoPropose || opts.Mode == "create", perm)
+	toolsList, err := a.buildTools(ctx, wsProfile, scopedFS, settings.HarnessAutoPropose || opts.Mode == "create", perm, opts)
 	if err != nil {
 		return err
 	}
@@ -311,6 +323,9 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	// 注入长期记忆：核心画像/偏好始终带上，与当前问题相关的记忆按相关度补充。
 	if memBlock := a.recallMemoryBlock(ctx, userText); memBlock != "" {
 		instruction += memBlock
+	}
+	if extra := strings.TrimSpace(opts.ExtraInstruction); extra != "" {
+		instruction += "\n\n" + extra
 	}
 
 	// 接入 Eino 官方 summarization 中间件：上下文接近模型窗口上限时自动压缩历史并落库。
@@ -453,6 +468,9 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 						}
 					}
 				}
+				if chunk.ReasoningContent != "" {
+					emit(StreamEvent{Type: "thinking", Content: chunk.ReasoningContent})
+				}
 				if chunk.Content != "" {
 					if firstTokenAt.IsZero() {
 						firstTokenAt = time.Now()
@@ -471,6 +489,9 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 					emit(StreamEvent{Type: "status", Content: "tool:" + tc.Function.Name})
 					toolLogs = append(toolLogs, map[string]string{"name": tc.Function.Name})
 				}
+			}
+			if mv.Message.ReasoningContent != "" {
+				emit(StreamEvent{Type: "thinking", Content: mv.Message.ReasoningContent})
 			}
 			if mv.Message.Content != "" {
 				if firstTokenAt.IsZero() {
@@ -622,7 +643,7 @@ func appendVaultSources(toolOutput string, out *[]store.SourceRef, seen map[stri
 
 // registerAgentOutputFile 把 Agent 通过通用文件工具（write_file/edit_file）写入产出目录的文件登记为产物，
 // 这样即使模型没有调用 write_output_file，对话结论后也会出现结果卡片，产出区也能统一查看与打开文件夹。
-func (a *AgentService) registerAgentOutputFile(ctx context.Context, absPath string) {
+func (a *AgentService) registerAgentOutputFile(ctx context.Context, absPath string, opts ChatOptions) {
 	base := filepath.Base(absPath)
 	title := strings.TrimSuffix(base, filepath.Ext(base))
 	if strings.TrimSpace(title) == "" {
@@ -648,12 +669,15 @@ func (a *AgentService) registerAgentOutputFile(ctx context.Context, absPath stri
 	if err := a.store.CreateOutput(ctx, &rec); err != nil {
 		return
 	}
-	if a.onOutput != nil {
+	if opts.OnTurnOutput != nil {
+		opts.OnTurnOutput(rec)
+	}
+	if !opts.SuppressGlobalOutputToast && a.onOutput != nil {
 		a.onOutput(rec)
 	}
 }
 
-func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfile, scopedFS *WorkspaceFS, allowSelfExtend bool, perm string) ([]tool.BaseTool, error) {
+func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfile, scopedFS *WorkspaceFS, allowSelfExtend bool, perm string, opts ChatOptions) ([]tool.BaseTool, error) {
 	type searchVaultIn struct {
 		Query string `json:"query" jsonschema:"required,description=搜索关键词或自然语言问题"`
 		Kind  string `json:"kind,omitempty" jsonschema:"description=可选过滤：knowledge（知识库，默认且唯一参与 RAG 索引的范围）"`
@@ -778,11 +802,11 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 	}
 
 	type writeOutIn struct {
-		Filename string `json:"filename" jsonschema:"required,description=输出文件名，支持 .md / .txt / .docx / .xlsx / .html"`
+		Filename string `json:"filename" jsonschema:"required,description=输出文件名，支持 .md / .txt / .docx / .xlsx / .pptx / .html"`
 		Title    string `json:"title" jsonschema:"required,description=文档或报表标题"`
-		Content  string `json:"content" jsonschema:"required,description=完整文本或 Markdown 内容（写入 .xlsx 时包含 Markdown 表格）"`
+		Content  string `json:"content" jsonschema:"required,description=完整文本或 Markdown 内容（写入 .xlsx 时包含 Markdown 表格；写入 .pptx 时按 ## 章节分页并支持表格与要点）"`
 	}
-	writeOutputTool, err := utils.InferTool("write_output_file", "将生成的文档或报表写入当前工作区产出目录（自动支持导出 .md / .txt / .docx / .xlsx / .html）并登记到产出区", func(ctx context.Context, in writeOutIn) (any, error) {
+	writeOutputTool, err := utils.InferTool("write_output_file", "将生成的文档或报表写入当前工作区产出目录（自动支持导出 .md / .txt / .docx / .xlsx / .pptx / .html）并登记到产出区", func(ctx context.Context, in writeOutIn) (any, error) {
 		outDir := strings.TrimSpace(ws.OutputDir)
 		if outDir == "" {
 			outDir = filepath.Join(a.cfg.WorkspaceDir, "outputs")
@@ -794,12 +818,15 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		if base == "" || base == "." {
 			base = "agent-output.md"
 		}
-		target := filepath.Join(outDir, base)
 		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), ".")
 		if ext == "" {
 			ext = "md"
-			target += ".md"
+			base += ".md"
+		} else if ext == "ppt" {
+			ext = "pptx"
+			base = strings.TrimSuffix(base, filepath.Ext(base)) + ".pptx"
 		}
+		target := filepath.Join(outDir, base)
 		var rawBytes []byte
 		var genErr error
 		switch ext {
@@ -807,6 +834,8 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 			rawBytes, genErr = exporter.MarkdownToDOCX(in.Title, in.Content)
 		case "xlsx":
 			rawBytes, genErr = exporter.MarkdownToXLSX(in.Content)
+		case "pptx":
+			rawBytes, genErr = exporter.MarkdownToPPTX(in.Title, in.Content)
 		case "html":
 			rawBytes = []byte(exporter.MarkdownToHTML(in.Title, in.Content))
 		default:
@@ -832,7 +861,10 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 			CreatedAt: time.Now(),
 		}
 		_ = a.store.CreateOutput(ctx, &rec)
-		if a.onOutput != nil {
+		if opts.OnTurnOutput != nil {
+			opts.OnTurnOutput(rec)
+		}
+		if !opts.SuppressGlobalOutputToast && a.onOutput != nil {
 			a.onOutput(rec)
 		}
 		return map[string]any{"output_id": rec.ID, "path": target, "format": ext}, nil
@@ -1011,6 +1043,34 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 			return nil, err
 		}
 		toolsList = append(toolsList, harnessTool, updateHarnessTool, createSkillTool)
+	}
+
+	if opts.AskUser != nil {
+		type askUserIn struct {
+			Title       string   `json:"title,omitempty" jsonschema:"description=简短提问标题"`
+			Question    string   `json:"question" jsonschema:"required,description=需要用户确认或回答的具体问题"`
+			Options     []string `json:"options,omitempty" jsonschema:"description=供用户点击选择的候选项列表（如 ['方案 A：按源表合并', '方案 B：按区统一格式整理']）"`
+			AllowCustom bool     `json:"allow_custom,omitempty" jsonschema:"description=是否允许用户输入补充说明（默认 true）"`
+			Placeholder string   `json:"placeholder,omitempty" jsonschema:"description=输入框提示语"`
+		}
+		askTool, err := utils.InferTool("ask_user", "当任务需要用户选择方案（如方案A/B）、确认口径或补充缺失信息时，向用户弹出交互确认面板并等待用户回答后继续执行", func(ctx context.Context, in askUserIn) (any, error) {
+			req := AskUserRequest{
+				Title:       in.Title,
+				Question:    in.Question,
+				Options:     in.Options,
+				AllowCustom: true,
+				Placeholder: in.Placeholder,
+			}
+			ans, err := opts.AskUser(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"user_answer": ans}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		toolsList = append(toolsList, askTool)
 	}
 
 	if a.harness != nil {

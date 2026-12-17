@@ -14,11 +14,19 @@ import (
 // FireCallback is invoked when a reminder or scheduled skill check triggers.
 type FireCallback func(ctx context.Context, ev store.CalendarEvent)
 
+// ExtraJob represents a cron-scheduled job registered outside calendar_events (e.g. scheduled_tasks, report_groups).
+type ExtraJob struct {
+	CronExpr string
+	Run      func(ctx context.Context)
+}
+
 // Scheduler manages one-shot reminders and recurring cron tasks backed by PostgreSQL.
 type Scheduler struct {
-	store  *store.Store
-	cron   *cron.Cron
-	onFire FireCallback
+	store             *store.Store
+	cron              *cron.Cron
+	onFire            FireCallback
+	extraJobsProvider func(ctx context.Context) ([]ExtraJob, error)
+	periodicTick      func(ctx context.Context)
 
 	mu     sync.Mutex
 	stopCh chan struct{}
@@ -31,6 +39,18 @@ func NewScheduler(st *store.Store, onFire FireCallback) *Scheduler {
 		onFire: onFire,
 		stopCh: make(chan struct{}),
 	}
+}
+
+func (s *Scheduler) SetExtraJobsProvider(fn func(ctx context.Context) ([]ExtraJob, error)) {
+	s.mu.Lock()
+	s.extraJobsProvider = fn
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) SetPeriodicTick(fn func(ctx context.Context)) {
+	s.mu.Lock()
+	s.periodicTick = fn
+	s.mu.Unlock()
 }
 
 func (s *Scheduler) Start(ctx context.Context) error {
@@ -53,11 +73,22 @@ func (s *Scheduler) Stop() {
 	s.wg.Wait()
 }
 
-// Reload rebuilds cron schedules from active calendar_events in PostgreSQL.
+// Reload rebuilds cron schedules from active calendar_events and extra automation jobs in PostgreSQL.
 func (s *Scheduler) Reload(ctx context.Context) error {
 	events, err := s.store.ListCalendarEvents(ctx, "active")
 	if err != nil {
 		return err
+	}
+
+	s.mu.Lock()
+	provider := s.extraJobsProvider
+	s.mu.Unlock()
+
+	var extraJobs []ExtraJob
+	if provider != nil {
+		if jobs, err := provider(ctx); err == nil {
+			extraJobs = jobs
+		}
 	}
 
 	s.mu.Lock()
@@ -73,12 +104,23 @@ func (s *Scheduler) Reload(ctx context.Context) error {
 		evCopy := ev
 		_, _ = c.AddFunc(ev.CronExpr, func() {
 			now := time.Now().UTC()
-			runCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			_ = s.store.UpdateCalendarEventStatus(runCtx, evCopy.ID, "active", &now)
 			if s.onFire != nil {
 				s.onFire(runCtx, evCopy)
 			}
+		})
+	}
+	for _, job := range extraJobs {
+		if job.CronExpr == "" || job.Run == nil {
+			continue
+		}
+		jobCopy := job
+		_, _ = c.AddFunc(jobCopy.CronExpr, func() {
+			runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			jobCopy.Run(runCtx)
 		})
 	}
 	c.Start()
@@ -91,16 +133,34 @@ func (s *Scheduler) oneShotLoop() {
 	defer s.wg.Done()
 	// Check immediately on boot (handles missed due reminders gently) then every 20s.
 	s.checkDueReminders()
+	s.runPeriodicTick()
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	tickCount := 0
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
 			s.checkDueReminders()
+			tickCount++
+			if tickCount%3 == 0 {
+				s.runPeriodicTick()
+			}
 		}
 	}
+}
+
+func (s *Scheduler) runPeriodicTick() {
+	s.mu.Lock()
+	fn := s.periodicTick
+	s.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	fn(ctx)
 }
 
 func (s *Scheduler) checkDueReminders() {
@@ -126,6 +186,14 @@ func (s *Scheduler) checkDueReminders() {
 }
 
 func (s *Scheduler) CreateOrUpdate(ctx context.Context, ev *store.CalendarEvent) error {
+	if ev.Recurrence.Type != "" && ev.Recurrence.Type != "none" {
+		ev.CronExpr = BuildCronExpr(ev.Recurrence, ev.CronExpr)
+	}
+	if ev.CronExpr != "" {
+		if err := ValidateCron(ev.CronExpr); err != nil {
+			return err
+		}
+	}
 	if err := s.store.UpsertCalendarEvent(ctx, ev); err != nil {
 		return err
 	}

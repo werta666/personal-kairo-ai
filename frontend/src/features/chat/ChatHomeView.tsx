@@ -120,6 +120,10 @@ export function ChatHomeView() {
     refreshSkills,
     refreshHarness,
     refreshChatSessions,
+    refreshInteractions,
+    refreshReportGroups,
+    liveSessions,
+    pendingInteractions,
     pushToast,
   } = useAppStore()
 
@@ -152,10 +156,18 @@ export function ChatHomeView() {
   const [permission, setPermission] = useState<PermissionMode>('workspace')
   const [streaming, setStreaming] = useState(false)
   const [liveStatus, setLiveStatus] = useState('idle')
+  const [thinkingText, setThinkingText] = useState('')
+  const [thinkingExpanded, setThinkingExpanded] = useState(true)
+  const [inlineOption, setInlineOption] = useState('')
+  const [inlineReply, setInlineReply] = useState('')
+  const [replyingInline, setReplyingInline] = useState(false)
   const [activeTools, setActiveTools] = useState<{ name: string; done?: boolean; duration?: number }[]>([])
+
+  const prevBgStreamingRef = useRef(false)
 
   const fileRef = useRef<HTMLInputElement>(null)
   const imgRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const endRef = useRef<HTMLDivElement>(null)
 
   // 从资源管理器拖拽文件/文件夹到对话区的状态
@@ -173,7 +185,16 @@ export function ChatHomeView() {
     return { prov, mod }
   }, [providers, activeProviderID, activeModelID])
 
+  const bgLive = activeSessionID ? liveSessions[activeSessionID] : undefined
+  const sessionInteraction = useMemo(
+    () => (activeSessionID ? pendingInteractions.find((p) => p.session_id === activeSessionID) : undefined),
+    [activeSessionID, pendingInteractions],
+  )
+
   useEffect(() => {
+    setThinkingText('')
+    setInlineOption('')
+    setInlineReply('')
     if (!activeSessionID) {
       setMessages([])
       setTelemetryItems([])
@@ -192,8 +213,35 @@ export function ChatHomeView() {
           setTelemetryItems([])
           setTelemetrySummary(null)
         }),
+      api
+        .getSessionLive(activeSessionID)
+        .then((live) => {
+          if (live.streaming) {
+            useAppStore.setState((s) => ({
+              liveSessions: { ...s.liveSessions, [activeSessionID]: live },
+            }))
+          }
+        })
+        .catch(() => {}),
     ])
   }, [activeSessionID])
+
+  useEffect(() => {
+    const cur = Boolean(bgLive?.streaming)
+    if (prevBgStreamingRef.current && !cur && activeSessionID) {
+      void Promise.all([
+        api.listChatMessages(activeSessionID).then(setMessages).catch(() => {}),
+        api
+          .getChatTelemetry(activeSessionID)
+          .then((res) => {
+            setTelemetryItems(res.items || [])
+            setTelemetrySummary(res.summary || null)
+          })
+          .catch(() => {}),
+      ])
+    }
+    prevBgStreamingRef.current = cur
+  }, [bgLive?.streaming, activeSessionID])
 
   useEffect(() => {
     if (chatDraftPrompt) {
@@ -204,7 +252,14 @@ export function ChatHomeView() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, streaming, activeTools])
+  }, [messages, streaming, activeTools, bgLive?.live_content, bgLive?.thinking_content, bgLive?.active_tools, sessionInteraction?.id])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`
+  }, [input, messages.length])
 
   // 注册 Wails 原生文件拖放监听：回调能拿到磁盘绝对路径（含文件夹），
   // 并且只处理落在当前对话区域内的拖放，避免误触其他页面。
@@ -280,6 +335,7 @@ export function ChatHomeView() {
     setAttachments([])
     setStreaming(true)
     setLiveStatus('thinking')
+    setThinkingText('')
     setActiveTools([])
 
     const attachNotes: string[] = []
@@ -320,6 +376,8 @@ export function ChatHomeView() {
         (ev) => {
           if (ev.type === 'status' && ev.content) {
             setLiveStatus(ev.content)
+          } else if (ev.type === 'thinking' && ev.content) {
+            setThinkingText((prev) => prev + ev.content)
           } else if (ev.type === 'tool_start' && ev.tool) {
             setActiveTools((prev) => [...prev, { name: ev.tool! }])
           } else if (ev.type === 'tool_end' && ev.tool) {
@@ -662,7 +720,7 @@ export function ChatHomeView() {
     if (custom) return custom.label || custom.value
     return activeEffort === 'low' ? '低' : activeEffort === 'high' ? '高' : activeEffort === 'medium' ? '中' : activeEffort
   }, [activeEffort, currentModel.mod])
-  const isEmpty = messages.length === 0
+  const isEmpty = messages.length === 0 && !bgLive?.streaming && !sessionInteraction
 
   const workspaceModeSelectors = (
     <div className="relative mb-2.5 flex items-center gap-4 px-1 text-[12.5px] text-[var(--text-secondary)]">
@@ -760,7 +818,7 @@ export function ChatHomeView() {
   )
 
   const composerBlock = (
-    <div className="w-full max-w-[500px]">
+    <div className="w-full max-w-[760px]">
       {workspaceModeSelectors}
 
       {dropImporting && (
@@ -775,7 +833,7 @@ export function ChatHomeView() {
           e.preventDefault()
           void sendMessage()
         }}
-        className="apple-composer px-3 pb-1.5 pt-2"
+        className="apple-composer px-4 pb-3 pt-3.5"
       >
         {(images.length > 0 || attachments.length > 0) && (
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
@@ -811,7 +869,8 @@ export function ChatHomeView() {
         )}
 
         <textarea
-          rows={1}
+          ref={textareaRef}
+          rows={isEmpty ? 3 : 2}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -825,19 +884,21 @@ export function ChatHomeView() {
               ? '描述要创造的模块或自动化 Skill...'
               : '描述任务，支持 / Skill 或 @ 资料...'
           }
-          className="w-full resize-none bg-transparent text-[13px] leading-snug text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+          className={`max-h-[220px] w-full resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)] ${
+            isEmpty ? 'min-h-[72px]' : 'min-h-[48px]'
+          }`}
         />
 
-        <div className="mt-1 flex items-center justify-between gap-2">
+        <div className="mt-2.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <input ref={fileRef} type="file" multiple className="hidden" onChange={handleAttach} />
             <button
               type="button"
               onClick={() => void pickAttachFiles()}
               title="上传文件（自动入库并转 Markdown 分析，支持 docx/xlsx/pptx/csv/md；也可直接拖拽文件到对话区）"
-              className="flex h-6.5 w-6.5 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-4 w-4" />
             </button>
 
             <div ref={docPickerRef} className="relative">
@@ -845,12 +906,12 @@ export function ChatHomeView() {
                 type="button"
                 onClick={() => setDocPickerOpen(!docPickerOpen)}
                 title="引用知识库已有文档 / Office 表格"
-                className="flex h-6.5 w-6.5 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
               >
-                <Paperclip className="h-3.5 w-3.5" />
+                <Paperclip className="h-4 w-4" />
               </button>
               {docPickerOpen && (
-                <div className="absolute bottom-9 left-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
+                <div className="absolute bottom-10 left-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
                   <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)]">引用知识库文档（自动转 Markdown）</div>
                   <div className="max-h-48 space-y-0.5 overflow-y-auto">
                     {documents.slice(0, 20).map((doc) => {
@@ -887,9 +948,9 @@ export function ChatHomeView() {
                   type="button"
                   onClick={() => void pickImages()}
                   title="上传图片（当前模型支持识图）"
-                  className="flex h-6.5 w-6.5 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
+                  className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
                 >
-                  <ImageIcon className="h-3.5 w-3.5" />
+                  <ImageIcon className="h-4 w-4" />
                 </button>
               </>
             )}
@@ -899,7 +960,7 @@ export function ChatHomeView() {
               <button
                 type="button"
                 onClick={() => setPermDropdownOpen(!permDropdownOpen)}
-                className={`flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] transition hover:bg-black/[0.05] dark:hover:bg-white/[0.08] ${
+                className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] transition hover:bg-black/[0.05] dark:hover:bg-white/[0.08] ${
                   permission === 'full'
                     ? 'text-amber-400'
                     : permission === 'read_only'
@@ -918,7 +979,7 @@ export function ChatHomeView() {
               </button>
 
               {permDropdownOpen && (
-                <div className="absolute bottom-9 left-0 z-30 w-56 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
+                <div className="absolute bottom-10 left-0 z-30 w-56 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
                   {(['read_only', 'workspace', 'full'] as PermissionMode[]).map((pKey) => {
                     const meta = PERMISSION_META[pKey]
                     const selected = permission === pKey
@@ -960,7 +1021,7 @@ export function ChatHomeView() {
             <button
               type="button"
               onClick={() => setModelPopoverOpen(!modelPopoverOpen)}
-              className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08]"
+              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.08]"
             >
               <span>{modelLabel}</span>
               {currentModel.mod?.supports_reasoning && activeEffort !== 'off' && (
@@ -972,7 +1033,7 @@ export function ChatHomeView() {
             </button>
 
             {modelPopoverOpen && (
-              <div className="absolute bottom-10 right-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 shadow-[var(--shadow-float)]">
+              <div className="absolute bottom-11 right-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 shadow-[var(--shadow-float)]">
                 <div className="mb-1.5 px-2 text-[10.5px] font-medium text-[var(--text-secondary)]">选择对话模型</div>
                 <div className="max-h-56 space-y-2 overflow-y-auto">
                   {providers
@@ -1040,9 +1101,9 @@ export function ChatHomeView() {
             <button
               type="submit"
               disabled={streaming || !input.trim()}
-              className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-white transition hover:opacity-90 disabled:opacity-35"
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-white transition hover:opacity-90 disabled:opacity-35"
             >
-              <ArrowUp className="h-3.5 w-3.5" />
+              <ArrowUp className="h-4 w-4" />
             </button>
           </div>
         </div>
@@ -1280,6 +1341,27 @@ export function ChatHomeView() {
                   )
                 })}
 
+                {streaming && thinkingText && (
+                  <div className="w-full max-w-[92%] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/75 px-4 py-3 text-[12.5px]">
+                    <button
+                      type="button"
+                      onClick={() => setThinkingExpanded((v) => !v)}
+                      className="flex w-full items-center justify-between text-left font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
+                        AI 思考流程
+                      </span>
+                      <ChevronDown className={`h-3.5 w-3.5 transition ${thinkingExpanded ? 'rotate-180' : ''}`} />
+                    </button>
+                    {thinkingExpanded && (
+                      <pre className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                        {thinkingText}
+                      </pre>
+                    )}
+                  </div>
+                )}
+
                 {activeTools.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {activeTools.map((t, i) => (
@@ -1294,11 +1376,144 @@ export function ChatHomeView() {
                     ))}
                   </div>
                 )}
+
+                {bgLive?.streaming && (
+                  <div className="w-full max-w-[92%] space-y-2.5">
+                    <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-secondary)]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                      <span>Kairo · {bgLive.group_name || '报表生成任务'}</span>
+                      <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px]">
+                        {bgLive.status === 'waiting_input'
+                          ? '等待你的交互回复'
+                          : bgLive.status.startsWith('tool:')
+                            ? `调用工具 ${bgLive.status.slice(5)}`
+                            : bgLive.status === 'streaming'
+                              ? '输出中'
+                              : '思考中'}
+                      </span>
+                    </div>
+
+                    {bgLive.thinking_content && (
+                      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/75 px-4 py-3 text-[12.5px]">
+                        <button
+                          type="button"
+                          onClick={() => setThinkingExpanded((v) => !v)}
+                          className="flex w-full items-center justify-between text-left font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                            实时思考过程
+                          </span>
+                          <ChevronDown className={`h-3.5 w-3.5 transition ${thinkingExpanded ? 'rotate-180' : ''}`} />
+                        </button>
+                        {thinkingExpanded && (
+                          <pre className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                            {bgLive.thinking_content}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
+                    {(bgLive.active_tools?.length || 0) > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {bgLive.active_tools.map((t, i) => (
+                          <span
+                            key={`${t.name}-${i}`}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums"
+                          >
+                            <Wrench className={`h-3 w-3 ${t.done ? 'text-emerald-500' : 'animate-pulse text-[var(--accent)]'}`} />
+                            <span>{t.name}</span>
+                            {t.duration_ms !== undefined && <span>{t.duration_ms}ms</span>}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="rounded-2xl rounded-tl-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-5 py-3.5 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-card)]">
+                      <div className="markdown-body">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                          {bgLive.live_content || '正在分析材料与规划步骤...'}
+                        </ReactMarkdown>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {sessionInteraction && (
+                  <div className="w-full max-w-[92%] space-y-3 rounded-2xl border border-amber-500/40 bg-amber-500/[0.06] p-4 shadow-[var(--shadow-card)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[13.5px] font-semibold">
+                        <Sparkles className="h-4 w-4 text-amber-500" />
+                        <span>{sessionInteraction.title}</span>
+                      </div>
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-500">
+                        等待你选择或输入
+                      </span>
+                    </div>
+                    <div className="markdown-body text-[13px]">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{sessionInteraction.question}</ReactMarkdown>
+                    </div>
+                    {(sessionInteraction.options?.length || 0) > 0 && (
+                      <div className="space-y-1.5">
+                        {sessionInteraction.options.map((opt) => {
+                          const picked = inlineOption === opt
+                          return (
+                            <button
+                              key={opt}
+                              type="button"
+                              onClick={() => setInlineOption(picked ? '' : opt)}
+                              className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-[12.5px] transition ${
+                                picked
+                                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/40'
+                              }`}
+                            >
+                              <span>{opt}</span>
+                              {picked && <span className="text-[11px]">已选</span>}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                      <textarea
+                        rows={2}
+                        value={inlineReply}
+                        onChange={(e) => setInlineReply(e.target.value)}
+                        placeholder={sessionInteraction.placeholder || '输入你的选择或补充说明...'}
+                        className="apple-input min-w-0 flex-1 p-2.5 text-[12.5px]"
+                      />
+                      <button
+                        type="button"
+                        disabled={replyingInline || (!inlineOption && !inlineReply.trim())}
+                        onClick={async () => {
+                          const ans =
+                            inlineOption && inlineReply.trim()
+                              ? `${inlineOption}\n补充说明：${inlineReply.trim()}`
+                              : inlineReply.trim() || inlineOption
+                          if (!ans) return
+                          setReplyingInline(true)
+                          try {
+                            await api.replyInteraction(sessionInteraction.id, ans)
+                            setInlineOption('')
+                            setInlineReply('')
+                            await Promise.all([refreshInteractions(), refreshReportGroups()])
+                          } finally {
+                            setReplyingInline(false)
+                          }
+                        }}
+                        className="apple-btn-primary shrink-0 px-4 py-2 text-[12.5px] disabled:opacity-40"
+                      >
+                        {replyingInline ? '提交中...' : '提交并继续'}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div ref={endRef} />
               </div>
             </div>
 
-            <div className="flex justify-center px-6 pb-3 pt-1">
+            <div className="flex justify-center px-6 pb-4 pt-2">
               {composerBlock}
             </div>
           </>

@@ -1,9 +1,9 @@
-import { X, Bell, CheckCircle2, Sparkles, Clock } from 'lucide-react'
+import { X, Bell, CheckCircle2, Sparkles, Clock, Download } from 'lucide-react'
 import { api } from '../lib/api'
 import { useAppStore } from '../store/useAppStore'
 
 export function ToastBanner() {
-  const { toasts, dismissToast, openOutput, setActiveNav, refreshCalendar, refreshHarness } = useAppStore()
+  const { toasts, dismissToast, openOutput, setActiveNav, setActiveSessionID, refreshCalendar, refreshHarness } = useAppStore()
 
   if (toasts.length === 0) return null
 
@@ -28,14 +28,48 @@ export function ToastBanner() {
           {t.body && <p className="m-0 text-[12px] text-[var(--text-secondary)]">{t.body}</p>}
 
           {t.outputId && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                onClick={() => {
+                  openOutput(t.outputId!)
+                  dismissToast(t.id)
+                }}
+                className="apple-btn-primary px-2.5 py-1 text-[11px]"
+              >
+                点击跳转查看
+              </button>
+              <button
+                onClick={async () => {
+                  const fmt = t.outputFormat || t.outputFormats?.[0] || 'md'
+                  const url = await api.getOutputDownloadUrl(t.outputId!, fmt)
+                  window.open(url, '_blank')
+                }}
+                className="apple-btn-secondary flex items-center gap-1 px-2.5 py-1 text-[11px]"
+              >
+                <Download className="h-3 w-3" /> 下载报表
+              </button>
+            </div>
+          )}
+          {t.sessionId && (
             <button
               onClick={() => {
-                openOutput(t.outputId!)
+                setActiveSessionID(t.sessionId!)
                 dismissToast(t.id)
               }}
               className="apple-btn-primary self-start px-2.5 py-1 text-[11px]"
             >
-              前往产出区查看
+              进入思考会话
+            </button>
+          )}
+          {t.navTarget && !t.outputId && (
+            <button
+              onClick={() => {
+                setActiveNav(t.navTarget!)
+                dismissToast(t.id)
+              }}
+              className="apple-btn-primary self-start px-2.5 py-1 text-[11px]"
+            >
+              前往查看
             </button>
           )}
           {t.pluginId && (
@@ -50,7 +84,7 @@ export function ToastBanner() {
               前往审批模块
             </button>
           )}
-          {t.eventId && (
+          {t.eventId && !t.outputId && (
             <div className="flex gap-1.5">
               <button
                 onClick={async () => {

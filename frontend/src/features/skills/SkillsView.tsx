@@ -14,14 +14,18 @@ import {
   Search,
   Power,
   FileCode2,
+  Link2,
+  AlertTriangle,
+  X,
 } from 'lucide-react'
-import { api, getWailsBridge, type Skill, type SkillStatusView } from '../../lib/api'
+import { ApiError, api, getWailsBridge, type Skill, type SkillRefItem, type SkillStatusView } from '../../lib/api'
 import { useAppStore } from '../../store/useAppStore'
 
 export function SkillsView() {
-  const { skills, runs, documents, refreshSkills, refreshVault, refreshOutputs, pushToast, openOutput, askAI } = useAppStore()
+  const { skills, runs, documents, refreshSkills, refreshVault, refreshOutputs, pushToast, openOutput, askAI, setActiveNav } = useAppStore()
   const [editing, setEditing] = useState<Skill | null>(null)
   const [runningID, setRunningID] = useState<string | null>(null)
+  const [blockedDelete, setBlockedDelete] = useState<{ skillName: string; refs: SkillRefItem[] } | null>(null)
   const [search, setSearch] = useState('')
   const [importMode, setImportMode] = useState<'none' | 'url' | 'ai'>('none')
   const [urlInput, setUrlInput] = useState('')
@@ -349,13 +353,14 @@ export function SkillsView() {
               <span className="text-[12px] font-semibold">1. 文件收集槽位</span>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const curSlots = editing.slots || []
                   setEditing({
                     ...editing,
                     slots: [
-                      ...editing.slots,
+                      ...curSlots,
                       {
-                        key: `slot_${editing.slots.length + 1}`,
+                        key: `slot_${curSlots.length + 1}`,
                         label: '新增材料槽位',
                         required: true,
                         source: 'file',
@@ -363,18 +368,18 @@ export function SkillsView() {
                       },
                     ],
                   })
-                }
+                }}
                 className="text-[12px] font-medium text-[var(--accent)]"
               >
                 + 添加槽位
               </button>
             </div>
-            {editing.slots.map((slot, idx) => (
+            {(editing.slots || []).map((slot, idx) => (
               <div key={idx} className="grid grid-cols-1 gap-2 rounded-lg bg-[var(--bg-surface)] p-2.5 sm:grid-cols-4">
                 <input
                   value={slot.label}
                   onChange={(e) => {
-                    const next = [...editing.slots]
+                    const next = [...(editing.slots || [])]
                     next[idx] = { ...slot, label: e.target.value }
                     setEditing({ ...editing, slots: next })
                   }}
@@ -382,9 +387,9 @@ export function SkillsView() {
                   className="apple-input px-2.5 py-1.5 text-[12px]"
                 />
                 <input
-                  value={(slot.match.ext || []).join(',')}
+                  value={(slot.match?.ext || []).join(',')}
                   onChange={(e) => {
-                    const next = [...editing.slots]
+                    const next = [...(editing.slots || [])]
                     next[idx] = {
                       ...slot,
                       match: { ...slot.match, ext: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) },
@@ -395,9 +400,9 @@ export function SkillsView() {
                   className="apple-input px-2.5 py-1.5 text-[12px]"
                 />
                 <input
-                  value={(slot.match.name_contains || []).join(',')}
+                  value={(slot.match?.name_contains || []).join(',')}
                   onChange={(e) => {
-                    const next = [...editing.slots]
+                    const next = [...(editing.slots || [])]
                     next[idx] = {
                       ...slot,
                       match: { ...slot.match, name_contains: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) },
@@ -413,7 +418,7 @@ export function SkillsView() {
                       type="checkbox"
                       checked={slot.required}
                       onChange={(e) => {
-                        const next = [...editing.slots]
+                        const next = [...(editing.slots || [])]
                         next[idx] = { ...slot, required: e.target.checked }
                         setEditing({ ...editing, slots: next })
                       }}
@@ -422,7 +427,7 @@ export function SkillsView() {
                   </label>
                   <button
                     type="button"
-                    onClick={() => setEditing({ ...editing, slots: editing.slots.filter((_, i) => i !== idx) })}
+                    onClick={() => setEditing({ ...editing, slots: (editing.slots || []).filter((_, i) => i !== idx) })}
                     className="text-[var(--text-secondary)] hover:text-red-500"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -438,28 +443,29 @@ export function SkillsView() {
               <span className="text-[12px] font-semibold">2. Eino Workflow 处理步骤</span>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const curSteps = editing.workflow?.steps || []
                   setEditing({
                     ...editing,
                     workflow: {
                       steps: [
-                        ...editing.workflow.steps,
-                        { id: `step_${editing.workflow.steps.length + 1}`, title: '新步骤', instruction: '处理收集到的材料' },
+                        ...curSteps,
+                        { id: `step_${curSteps.length + 1}`, title: '新步骤', instruction: '处理收集到的材料' },
                       ],
                     },
                   })
-                }
+                }}
                 className="text-[12px] font-medium text-[var(--accent)]"
               >
                 + 添加步骤
               </button>
             </div>
-            {editing.workflow.steps.map((st, idx) => (
+            {(editing.workflow?.steps || []).map((st, idx) => (
               <div key={idx} className="grid grid-cols-1 gap-2 rounded-lg bg-[var(--bg-surface)] p-2.5 sm:grid-cols-3">
                 <input
                   value={st.title}
                   onChange={(e) => {
-                    const steps = [...editing.workflow.steps]
+                    const steps = [...(editing.workflow?.steps || [])]
                     steps[idx] = { ...st, title: e.target.value }
                     setEditing({ ...editing, workflow: { steps } })
                   }}
@@ -469,7 +475,7 @@ export function SkillsView() {
                 <input
                   value={st.instruction}
                   onChange={(e) => {
-                    const steps = [...editing.workflow.steps]
+                    const steps = [...(editing.workflow?.steps || [])]
                     steps[idx] = { ...st, instruction: e.target.value }
                     setEditing({ ...editing, workflow: { steps } })
                   }}
@@ -480,9 +486,45 @@ export function SkillsView() {
             ))}
           </div>
 
-          {/* Step 3: SKILL.md */}
+          {/* Step 3: Output formats */}
+          <div className="space-y-2 rounded-xl bg-[var(--bg-canvas)] p-4">
+            <div className="text-[12px] font-semibold">3. 默认导出报表格式</div>
+            <div className="flex flex-wrap gap-3 text-[12px]">
+              {[
+                { id: 'md', label: 'MD' },
+                { id: 'html', label: 'HTML' },
+                { id: 'docx', label: 'DOCX' },
+                { id: 'xlsx', label: 'XLSX 表格' },
+                { id: 'pptx', label: 'PPT 汇报' },
+              ].map((item) => {
+                const fmts = editing.output?.formats || ['md', 'html', 'docx']
+                const checked = fmts.includes(item.id)
+                return (
+                  <label key={item.id} className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        const next = e.target.checked ? [...fmts, item.id] : fmts.filter((x) => x !== item.id)
+                        setEditing({
+                          ...editing,
+                          output: {
+                            dir: editing.output?.dir || `outputs/${editing.id}`,
+                            formats: next.length > 0 ? next : [item.id],
+                          },
+                        })
+                      }}
+                    />
+                    {item.label}
+                  </label>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Step 4: SKILL.md */}
           <div>
-            <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">3. SKILL.md 写作规范</label>
+            <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">4. SKILL.md 写作规范</label>
             <textarea
               rows={4}
               value={editing.skill_md || ''}
@@ -518,8 +560,42 @@ export function SkillsView() {
                         已集齐
                       </span>
                     )}
+                    {(sv.references?.length || 0) > 0 && (
+                      <span
+                        title={(sv.references || []).map((r) => r.name).join('、')}
+                        className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400"
+                      >
+                        <Link2 className="h-3 w-3" />
+                        {(sv.scheduled_ref_count || 0) > 0 && `定时引用 ${sv.scheduled_ref_count}`}
+                        {(sv.scheduled_ref_count || 0) > 0 && (sv.report_group_ref_count || 0) > 0 && ' · '}
+                        {(sv.report_group_ref_count || 0) > 0 && `报表组引用 ${sv.report_group_ref_count}`}
+                      </span>
+                    )}
                   </div>
                   <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">{sv.skill.description || '无描述'}</p>
+                  {(sv.references?.length || 0) > 0 && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                      <span>引用来源：</span>
+                      {(sv.references || []).map((r) => (
+                        <button
+                          key={`${r.kind}-${r.id}`}
+                          type="button"
+                          onClick={() =>
+                            setActiveNav(
+                              r.kind === 'scheduled_task'
+                                ? 'schedules'
+                                : r.kind === 'calendar_event'
+                                  ? 'calendar'
+                                  : 'outputs',
+                            )
+                          }
+                          className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] hover:text-[var(--accent)]"
+                        >
+                          {r.kind === 'scheduled_task' ? '定时任务' : r.kind === 'calendar_event' ? '日历日程' : '报表组'}：{r.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   {sv.total_required > 0 && (
                     <div className="mt-2.5 h-1.5 w-52 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                       <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-[var(--accent)] transition-all" />
@@ -538,7 +614,20 @@ export function SkillsView() {
                   >
                     <Power className="h-3.5 w-3.5" /> {sv.skill.enabled ? '已启用' : '已停用'}
                   </button>
-                  <button onClick={() => setEditing(sv.skill)} className="apple-btn-secondary px-3 py-1.5 text-[12px]">
+                  <button
+                    onClick={() =>
+                      setEditing({
+                        ...sv.skill,
+                        slots: sv.skill.slots || [],
+                        workflow: { steps: sv.skill.workflow?.steps || [] },
+                        output: {
+                          formats: sv.skill.output?.formats || ['md', 'html', 'docx'],
+                          dir: sv.skill.output?.dir || `outputs/${sv.skill.id}`,
+                        },
+                      })
+                    }
+                    className="apple-btn-secondary px-3 py-1.5 text-[12px]"
+                  >
                     编辑
                   </button>
                   <button
@@ -551,9 +640,21 @@ export function SkillsView() {
                   </button>
                   <button
                     onClick={async () => {
-                      await api.deleteSkill(sv.skill.id)
-                      await refreshSkills()
-                      pushToast({ title: 'Skill 已删除', body: sv.skill.name, kind: 'info' })
+                      if (sv.references && sv.references.length > 0) {
+                        setBlockedDelete({ skillName: sv.skill.name, refs: sv.references })
+                        return
+                      }
+                      try {
+                        await api.deleteSkill(sv.skill.id)
+                        await refreshSkills()
+                        pushToast({ title: 'Skill 已删除', body: sv.skill.name, kind: 'info' })
+                      } catch (err: any) {
+                        if (err instanceof ApiError && err.status === 409 && Array.isArray(err.data?.references)) {
+                          setBlockedDelete({ skillName: sv.skill.name, refs: err.data.references })
+                          return
+                        }
+                        pushToast({ title: '删除失败', body: err?.message || '', kind: 'warning' })
+                      }
                     }}
                     title="删除 Skill"
                     className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-red-500"
@@ -563,9 +664,9 @@ export function SkillsView() {
                 </div>
               </div>
 
-              {sv.skill.slots.length > 0 && (
+              {(sv.skill.slots?.length || 0) > 0 && (
                 <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
-                  {sv.skill.slots.map((slot) => {
+                  {(sv.skill.slots || []).map((slot) => {
                     const docIDs = filledMap[slot.key] || []
                     const matchedDocs = docIDs.map((id) => documents.find((d) => d.id === id)).filter(Boolean)
                     const done = matchedDocs.length > 0
@@ -654,6 +755,75 @@ export function SkillsView() {
           <button onClick={() => openOutput('')} className="mt-3 text-[12px] font-medium text-[var(--accent)]">
             前往产出区查看全部生成报表 →
           </button>
+        </div>
+      )}
+
+      {/* Blocking modal when skill is referenced by scheduled tasks / report groups */}
+      {blockedDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+          <div className="apple-card w-full max-w-md space-y-4 p-5 shadow-[var(--shadow-float)]">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-amber-500">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h3 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
+                  无法直接删除「{blockedDelete.skillName}」
+                </h3>
+              </div>
+              <button
+                onClick={() => setBlockedDelete(null)}
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="m-0 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+              该技能当前正被以下 <strong className="text-[var(--text-primary)]">{blockedDelete.refs.length}</strong> 处任务或报表组引用，请先解除绑定后再删除，避免定时任务失效：
+            </p>
+            <div className="max-h-56 space-y-2 overflow-y-auto">
+              {blockedDelete.refs.map((r) => (
+                <div
+                  key={`${r.kind}-${r.id}`}
+                  className="flex items-center justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[12.5px]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-medium">{r.name}</div>
+                    <div className="text-[11px] text-[var(--text-secondary)]">
+                      {r.kind === 'scheduled_task'
+                        ? '定时任务'
+                        : r.kind === 'calendar_event'
+                          ? '今日日历调度'
+                          : '报表产出组'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBlockedDelete(null)
+                      setActiveNav(
+                        r.kind === 'scheduled_task'
+                          ? 'schedules'
+                          : r.kind === 'calendar_event'
+                            ? 'calendar'
+                            : 'outputs',
+                      )
+                    }}
+                    className="apple-btn-secondary shrink-0 px-2.5 py-1 text-[11px] text-[var(--accent)]"
+                  >
+                    前往解绑
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setBlockedDelete(null)}
+                className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+              >
+                知道了
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

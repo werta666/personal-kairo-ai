@@ -26,9 +26,23 @@ func init() {
 }
 
 type WorkflowInput struct {
-	RunID   string
-	SkillID string
-	BatchID string
+	RunID           string
+	SkillID         string
+	BatchID         string
+	CustomTitle     string
+	CustomBatchKey  string
+	CustomOutputDir string
+	CustomFormats   []string
+	CustomDocs      []LoadedSlotDoc
+}
+
+type CustomRunOptions struct {
+	Title            string
+	BatchKey         string
+	OutputDir        string
+	Formats          []string
+	Docs             []LoadedSlotDoc
+	SuppressOnOutput bool
 }
 
 type LoadedSlotDoc struct {
@@ -40,12 +54,15 @@ type LoadedSlotDoc struct {
 }
 
 type WorkflowState struct {
-	RunID       string
-	Skill       store.Skill
-	Batch       store.SkillBatch
-	Docs        []LoadedSlotDoc
-	StepOutputs []string
-	Markdown    string
+	RunID         string
+	Skill         store.Skill
+	Batch         store.SkillBatch
+	Docs          []LoadedSlotDoc
+	StepOutputs   []string
+	Markdown      string
+	OutputTitle   string
+	OutputDir     string
+	OutputFormats []string
 }
 
 type WorkflowOutput struct {
@@ -87,46 +104,74 @@ func (e *WorkflowEngine) buildRunnable(ctx context.Context) (compose.Runnable[Wo
 			sk.SkillMD = string(b)
 		}
 		var batch *store.SkillBatch
-		if bid, bErr := uuid.Parse(in.BatchID); bErr == nil {
-			batch, err = e.store.GetBatchByID(ctx, bid)
-		}
-		if batch == nil {
-			batch, err = e.store.GetOrCreateActiveBatch(ctx, sk.ID, time.Now().Format("2006-01"))
-		}
-		if err != nil || batch == nil {
-			return WorkflowState{}, fmt.Errorf("batch not found: %v", err)
-		}
-
 		var loaded []LoadedSlotDoc
-		seen := map[uuid.UUID]bool{}
-		for slotKey, ids := range batch.FilledSlots {
-			for _, id := range ids {
-				if seen[id] {
-					continue
-				}
-				seen[id] = true
-				doc, text, err := e.vault.ReadDocumentText(ctx, id)
-				if err != nil || doc == nil {
-					continue
-				}
-				if len([]rune(text)) > 6000 {
-					text = string([]rune(text)[:6000]) + "\n...(内容已截断)"
+		if len(in.CustomDocs) > 0 || in.CustomBatchKey != "" {
+			batchKey := in.CustomBatchKey
+			if batchKey == "" {
+				batchKey = time.Now().Format("2006-01")
+			}
+			batch = &store.SkillBatch{
+				SkillID:  sk.ID,
+				BatchKey: batchKey,
+			}
+			loaded = make([]LoadedSlotDoc, 0, len(in.CustomDocs))
+			for _, d := range in.CustomDocs {
+				txt := d.Content
+				if len([]rune(txt)) > 6000 {
+					txt = string([]rune(txt)[:6000]) + "\n...(内容已截断)"
 				}
 				loaded = append(loaded, LoadedSlotDoc{
-					SlotKey: slotKey,
-					DocID:   doc.ID,
-					Title:   doc.Title,
-					RelPath: doc.RelPath,
-					Content: text,
+					SlotKey: d.SlotKey,
+					DocID:   d.DocID,
+					Title:   d.Title,
+					RelPath: d.RelPath,
+					Content: txt,
 				})
+			}
+		} else {
+			if bid, bErr := uuid.Parse(in.BatchID); bErr == nil {
+				batch, err = e.store.GetBatchByID(ctx, bid)
+			}
+			if batch == nil {
+				batch, err = e.store.GetOrCreateActiveBatch(ctx, sk.ID, time.Now().Format("2006-01"))
+			}
+			if err != nil || batch == nil {
+				return WorkflowState{}, fmt.Errorf("batch not found: %v", err)
+			}
+
+			seen := map[uuid.UUID]bool{}
+			for slotKey, ids := range batch.FilledSlots {
+				for _, id := range ids {
+					if seen[id] {
+						continue
+					}
+					seen[id] = true
+					doc, text, err := e.vault.ReadDocumentText(ctx, id)
+					if err != nil || doc == nil {
+						continue
+					}
+					if len([]rune(text)) > 6000 {
+						text = string([]rune(text)[:6000]) + "\n...(内容已截断)"
+					}
+					loaded = append(loaded, LoadedSlotDoc{
+						SlotKey: slotKey,
+						DocID:   doc.ID,
+						Title:   doc.Title,
+						RelPath: doc.RelPath,
+						Content: text,
+					})
+				}
 			}
 		}
 
 		return WorkflowState{
-			RunID: in.RunID,
-			Skill: *sk,
-			Batch: *batch,
-			Docs:  loaded,
+			RunID:         in.RunID,
+			Skill:         *sk,
+			Batch:         *batch,
+			Docs:          loaded,
+			OutputTitle:   in.CustomTitle,
+			OutputDir:     in.CustomOutputDir,
+			OutputFormats: in.CustomFormats,
 		}, nil
 	})).AddInput(compose.START)
 
@@ -195,19 +240,30 @@ func (e *WorkflowEngine) buildRunnable(ctx context.Context) (compose.Runnable[Wo
 		var sourceIDs []uuid.UUID
 		for _, d := range st.Docs {
 			sources = append(sources, exporter.SourceDocMeta{Title: d.Title, RelPath: d.RelPath})
-			sourceIDs = append(sourceIDs, d.DocID)
+			if d.DocID != uuid.Nil {
+				sourceIDs = append(sourceIDs, d.DocID)
+			}
 		}
 
-		outDir := st.Skill.Output.Dir
+		outDir := st.OutputDir
+		if outDir == "" {
+			outDir = st.Skill.Output.Dir
+		}
 		if outDir == "" {
 			outDir = "outputs/" + st.Skill.ID
 		}
-		formats := st.Skill.Output.Formats
+		formats := st.OutputFormats
+		if len(formats) == 0 {
+			formats = st.Skill.Output.Formats
+		}
 		if len(formats) == 0 {
 			formats = []string{"md", "html", "docx"}
 		}
 
-		title := fmt.Sprintf("%s · %s", st.Skill.Name, st.Batch.BatchKey)
+		title := st.OutputTitle
+		if title == "" {
+			title = fmt.Sprintf("%s · %s", st.Skill.Name, st.Batch.BatchKey)
+		}
 		art, err := exporter.Render(e.cfg.WorkspaceDir, exporter.RenderInput{
 			OutputDir:   outDir,
 			BaseName:    st.Skill.ID,
@@ -281,7 +337,45 @@ func (e *WorkflowEngine) RunSkill(ctx context.Context, sk store.Skill, batch *st
 		SkillID: sk.ID,
 		BatchID: batch.ID.String(),
 	}, compose.WithCheckPointID(cpID))
-	return e.finalizeInvoke(ctx, run, batch, out, err)
+	run, _, finErr := e.finalizeInvoke(ctx, run, batch, out, err, false)
+	return run, finErr
+}
+
+// RunSkillWithCustomDocs executes a Skill workflow over an explicit list of documents (e.g. from a ReportGroup).
+func (e *WorkflowEngine) RunSkillWithCustomDocs(ctx context.Context, sk store.Skill, opts CustomRunOptions) (*store.WorkflowRun, *store.OutputRecord, error) {
+	runID := uuid.New()
+	cpID := "cp-" + runID.String()
+	run := &store.WorkflowRun{
+		ID:           runID,
+		SkillID:      sk.ID,
+		Status:       "running",
+		CheckpointID: cpID,
+		StartedAt:    time.Now().UTC(),
+	}
+	if err := e.store.CreateWorkflowRun(ctx, run); err != nil {
+		return nil, nil, err
+	}
+
+	runnable, err := e.buildRunnable(ctx)
+	if err != nil {
+		now := time.Now().UTC()
+		run.Status = "failed"
+		run.ErrorMessage = err.Error()
+		run.FinishedAt = &now
+		_ = e.store.UpdateWorkflowRun(ctx, run)
+		return run, nil, err
+	}
+
+	out, err := runnable.Invoke(ctx, WorkflowInput{
+		RunID:           runID.String(),
+		SkillID:         sk.ID,
+		CustomTitle:     opts.Title,
+		CustomBatchKey:  opts.BatchKey,
+		CustomOutputDir: opts.OutputDir,
+		CustomFormats:   opts.Formats,
+		CustomDocs:      opts.Docs,
+	}, compose.WithCheckPointID(cpID))
+	return e.finalizeInvoke(ctx, run, nil, out, err, opts.SuppressOnOutput)
 }
 
 func (e *WorkflowEngine) ResumeRun(ctx context.Context, runID uuid.UUID, feedback string) (*store.WorkflowRun, error) {
@@ -316,10 +410,11 @@ func (e *WorkflowEngine) ResumeRun(ctx context.Context, runID uuid.UUID, feedbac
 		RunID:   run.ID.String(),
 		SkillID: run.SkillID,
 	}, compose.WithCheckPointID(run.CheckpointID))
-	return e.finalizeInvoke(ctx, run, batch, out, err)
+	resumed, _, finErr := e.finalizeInvoke(ctx, run, batch, out, err, false)
+	return resumed, finErr
 }
 
-func (e *WorkflowEngine) finalizeInvoke(ctx context.Context, run *store.WorkflowRun, batch *store.SkillBatch, out WorkflowOutput, err error) (*store.WorkflowRun, error) {
+func (e *WorkflowEngine) finalizeInvoke(ctx context.Context, run *store.WorkflowRun, batch *store.SkillBatch, out WorkflowOutput, err error, suppressOnOutput bool) (*store.WorkflowRun, *store.OutputRecord, error) {
 	if err != nil {
 		if info, ok := compose.ExtractInterruptInfo(err); ok {
 			payload := map[string]any{
@@ -337,7 +432,7 @@ func (e *WorkflowEngine) finalizeInvoke(ctx context.Context, run *store.Workflow
 				batch.Status = "interrupted"
 				_ = e.store.UpdateBatch(ctx, batch)
 			}
-			return run, nil
+			return run, nil, nil
 		}
 		now := time.Now().UTC()
 		run.Status = "failed"
@@ -348,7 +443,7 @@ func (e *WorkflowEngine) finalizeInvoke(ctx context.Context, run *store.Workflow
 			batch.Status = "failed"
 			_ = e.store.UpdateBatch(ctx, batch)
 		}
-		return run, err
+		return run, nil, err
 	}
 
 	now := time.Now().UTC()
@@ -361,10 +456,14 @@ func (e *WorkflowEngine) finalizeInvoke(ctx context.Context, run *store.Workflow
 		_ = e.store.UpdateBatch(ctx, batch)
 	}
 
-	if rec, gErr := e.store.GetOutput(ctx, out.OutputID); gErr == nil && rec != nil && e.onOutput != nil {
-		e.onOutput(ctx, *rec, *run)
+	var recPtr *store.OutputRecord
+	if rec, gErr := e.store.GetOutput(ctx, out.OutputID); gErr == nil && rec != nil {
+		recPtr = rec
+		if !suppressOnOutput && e.onOutput != nil {
+			e.onOutput(ctx, *rec, *run)
+		}
 	}
-	return run, nil
+	return run, recPtr, nil
 }
 
 func buildDeterministicSummary(sk store.Skill, docs []LoadedSlotDoc, step store.WorkflowStepSpec) string {

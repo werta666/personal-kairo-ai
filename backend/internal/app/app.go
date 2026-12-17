@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"kairo/backend/internal/api"
+	"kairo/backend/internal/automation"
 	"kairo/backend/internal/calendar"
 	"kairo/backend/internal/collector"
 	"kairo/backend/internal/config"
@@ -30,14 +31,15 @@ type SSEMessage struct {
 
 // App owns the full Kairo backend lifecycle, independent of any desktop shell.
 type App struct {
-	Config    config.Config
-	Store     *store.Store
-	Vault     *vault.Service
-	Calendar  *calendar.Scheduler
-	Workflow  *eino.WorkflowEngine
-	Collector *collector.Service
-	Harness   *harness.Manager
-	Agent     *eino.AgentService
+	Config     config.Config
+	Store      *store.Store
+	Vault      *vault.Service
+	Calendar   *calendar.Scheduler
+	Workflow   *eino.WorkflowEngine
+	Collector  *collector.Service
+	Automation *automation.Service
+	Harness    *harness.Manager
+	Agent      *eino.AgentService
 
 	OnDesktopNotify func(title, body string)
 	Addr            string
@@ -80,8 +82,26 @@ func New(ctx context.Context, cfg config.Config, notify func(title, body string)
 	a.Collector = collector.NewService(cfg.WorkspaceDir, st, a.Workflow, a.Broadcast)
 	a.Harness = harness.NewManager(cfg.WorkspaceDir, st, a.Broadcast)
 	a.Calendar = calendar.NewScheduler(st, func(cctx context.Context, ev store.CalendarEvent) {
-		if ev.Kind == "skill_cron" && ev.SkillID != "" {
-			a.Collector.CheckAndTriggerFromCron(cctx, ev.SkillID)
+		if ev.TaskID != nil && a.Automation != nil {
+			_, _ = a.Automation.RunScheduledTask(cctx, *ev.TaskID)
+			return
+		}
+		if (ev.Kind == "skill_cron" || ev.Kind == "scheduled_task") && ev.SkillID != "" {
+			run, err := a.Collector.TriggerSkill(cctx, ev.SkillID)
+			msg := fmt.Sprintf("日程「%s」已触发技能执行", ev.Title)
+			if err != nil {
+				msg = fmt.Sprintf("日程「%s」执行技能失败：%v", ev.Title, err)
+			} else if run != nil && run.Summary != "" {
+				msg = run.Summary
+			}
+			a.Broadcast("calendar.reminder", map[string]any{
+				"id":      ev.ID.String(),
+				"title":   fmt.Sprintf("日程定时执行：%s", ev.Title),
+				"message": msg,
+			})
+			if a.OnDesktopNotify != nil {
+				a.OnDesktopNotify("日程定时执行", ev.Title)
+			}
 			return
 		}
 		a.Broadcast("calendar.reminder", ev)
@@ -89,16 +109,21 @@ func New(ctx context.Context, cfg config.Config, notify func(title, body string)
 			a.OnDesktopNotify("工作提醒", ev.Title)
 		}
 	})
+	a.Automation = automation.NewService(cfg.WorkspaceDir, st, a.Vault, a.Collector, a.Workflow, a.Calendar, a.Broadcast, a.OnDesktopNotify)
+	a.Calendar.SetExtraJobsProvider(a.Automation.BuildCronJobs)
+	a.Calendar.SetPeriodicTick(a.Automation.PeriodicTick)
 
 	a.Vault.RegisterOnArchived(func(cctx context.Context, doc *store.Document) {
 		a.Broadcast("vault.updated", doc)
 		a.Collector.OnDocumentArchived(cctx, doc)
+		a.Automation.OnDocumentArchived(cctx, doc)
 	})
 
 	calBridge := &calendarBridge{sched: a.Calendar, st: st}
 	a.Agent = eino.NewAgentService(cfg, st, a.Vault, a.Collector, calBridge, a.Harness, func(out store.OutputRecord) {
 		a.Broadcast("output.created", out)
 	})
+	a.Automation.SetAgent(a.Agent)
 
 	if err := a.Vault.Start(ctx); err != nil {
 		_ = st.Close()
@@ -126,16 +151,17 @@ func New(ctx context.Context, cfg config.Config, notify func(title, body string)
 // StartHTTP binds and serves the REST + SSE API on configured Host:Port (or next free local port).
 func (a *App) StartHTTP() (string, error) {
 	handler := api.NewRouter(api.Deps{
-		Config:    a.Config,
-		Store:     a.Store,
-		Vault:     a.Vault,
-		Calendar:  a.Calendar,
-		Collector: a.Collector,
-		Workflow:  a.Workflow,
-		Harness:   a.Harness,
-		Agent:     a.Agent,
-		Subscribe: a.Subscribe,
-		Broadcast: a.Broadcast,
+		Config:     a.Config,
+		Store:      a.Store,
+		Vault:      a.Vault,
+		Calendar:   a.Calendar,
+		Collector:  a.Collector,
+		Automation: a.Automation,
+		Workflow:   a.Workflow,
+		Harness:    a.Harness,
+		Agent:      a.Agent,
+		Subscribe:  a.Subscribe,
+		Broadcast:  a.Broadcast,
 	})
 
 	addr := fmt.Sprintf("%s:%d", a.Config.Host, a.Config.Port)

@@ -60,10 +60,21 @@ func Render(workspaceDir string, in RenderInput) (*RenderedArtifact, error) {
 		Paths: make(map[string]string),
 	}
 
+	seenFormats := map[string]bool{}
 	for _, f := range in.Formats {
 		fmtKey := strings.ToLower(strings.TrimSpace(f))
+		if fmtKey == "markdown" {
+			fmtKey = "md"
+		}
+		if fmtKey == "ppt" {
+			fmtKey = "pptx"
+		}
+		if fmtKey == "" || seenFormats[fmtKey] {
+			continue
+		}
+		seenFormats[fmtKey] = true
 		switch fmtKey {
-		case "md", "markdown":
+		case "md":
 			p := filepath.Join(targetDir, "report.md")
 			if err := os.WriteFile(p, []byte(in.Markdown), 0o644); err != nil {
 				return nil, err
@@ -103,6 +114,44 @@ func Render(workspaceDir string, in RenderInput) (*RenderedArtifact, error) {
 			rel = filepath.ToSlash(rel)
 			res.Paths["docx"] = rel
 			res.Formats = append(res.Formats, "docx")
+			if res.PrimaryRelPath == "" {
+				res.PrimaryRelPath = rel
+				res.PrimaryFormat = "docx"
+			}
+		case "xlsx":
+			p := filepath.Join(targetDir, "report.xlsx")
+			xlsxBytes, err := MarkdownToXLSX(in.Markdown)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(p, xlsxBytes, 0o644); err != nil {
+				return nil, err
+			}
+			rel, _ := filepath.Rel(workspaceDir, p)
+			rel = filepath.ToSlash(rel)
+			res.Paths["xlsx"] = rel
+			res.Formats = append(res.Formats, "xlsx")
+			if res.PrimaryRelPath == "" {
+				res.PrimaryRelPath = rel
+				res.PrimaryFormat = "xlsx"
+			}
+		case "pptx":
+			p := filepath.Join(targetDir, "report.pptx")
+			pptxBytes, err := MarkdownToPPTX(in.Title, in.Markdown)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(p, pptxBytes, 0o644); err != nil {
+				return nil, err
+			}
+			rel, _ := filepath.Rel(workspaceDir, p)
+			rel = filepath.ToSlash(rel)
+			res.Paths["pptx"] = rel
+			res.Formats = append(res.Formats, "pptx")
+			if res.PrimaryRelPath == "" {
+				res.PrimaryRelPath = rel
+				res.PrimaryFormat = "pptx"
+			}
 		}
 	}
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 
+	"kairo/backend/internal/automation"
 	"kairo/backend/internal/calendar"
 	"kairo/backend/internal/collector"
 	"kairo/backend/internal/config"
@@ -28,16 +30,17 @@ type SSEEvent interface {
 }
 
 type Deps struct {
-	Config    config.Config
-	Store     *store.Store
-	Vault     *vault.Service
-	Calendar  *calendar.Scheduler
-	Collector *collector.Service
-	Workflow  *eino.WorkflowEngine
-	Harness   *harness.Manager
-	Agent     *eino.AgentService
-	Subscribe func() (<-chan SSEEventItem, func())
-	Broadcast func(eventType string, payload any)
+	Config     config.Config
+	Store      *store.Store
+	Vault      *vault.Service
+	Calendar   *calendar.Scheduler
+	Collector  *collector.Service
+	Automation *automation.Service
+	Workflow   *eino.WorkflowEngine
+	Harness    *harness.Manager
+	Agent      *eino.AgentService
+	Subscribe  func() (<-chan SSEEventItem, func())
+	Broadcast  func(eventType string, payload any)
 }
 
 func NewRouter(d Deps) http.Handler {
@@ -165,6 +168,34 @@ func NewRouter(d Deps) http.Handler {
 		})
 
 		// Vault: Library + Obsidian Memory
+		r.Get("/vault/dirs", func(w http.ResponseWriter, r *http.Request) {
+			dirs, err := d.Vault.ListDirs()
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, dirs)
+		})
+		r.Post("/vault/dirs", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Path string `json:"path"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			norm, err := vault.NormalizeVaultDir(in.Path)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if _, err := d.Vault.EnsureDir(norm); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			dirs, _ := d.Vault.ListDirs()
+			writeJSON(w, 200, map[string]any{"path": norm, "dirs": dirs})
+		})
 		r.Get("/vault/documents", func(w http.ResponseWriter, r *http.Request) {
 			kind := r.URL.Query().Get("kind")
 			tag := r.URL.Query().Get("tag")
@@ -480,6 +511,286 @@ func NewRouter(d Deps) http.Handler {
 		})
 		r.Delete("/skills/{id}", func(w http.ResponseWriter, r *http.Request) {
 			if err := d.Collector.DeleteSkill(r.Context(), chi.URLParam(r, "id")); err != nil {
+				var inUse *collector.SkillInUseError
+				if errors.As(err, &inUse) {
+					writeJSON(w, 409, map[string]any{
+						"error":      inUse.Error(),
+						"references": inUse.Refs,
+					})
+					return
+				}
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+
+		// Scheduled Tasks
+		r.Get("/schedules", func(w http.ResponseWriter, r *http.Request) {
+			list, err := d.Automation.ListScheduledTasks(r.Context())
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, list)
+		})
+		r.Post("/schedules", func(w http.ResponseWriter, r *http.Request) {
+			var t store.ScheduledTask
+			if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			saved, err := d.Automation.SaveScheduledTask(r.Context(), &t)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, saved)
+		})
+		r.Post("/schedules/{id}/toggle", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			var in struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			saved, err := d.Automation.ToggleScheduledTask(r.Context(), id, in.Enabled)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, saved)
+		})
+		r.Post("/schedules/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			res, err := d.Automation.RunScheduledTask(r.Context(), id)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, res)
+		})
+		r.Delete("/schedules/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := d.Automation.DeleteScheduledTask(r.Context(), id); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+
+		// File Collection Tasks
+		r.Get("/collections", func(w http.ResponseWriter, r *http.Request) {
+			list, err := d.Automation.ListCollectionTaskViews(r.Context())
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, list)
+		})
+		r.Post("/collections", func(w http.ResponseWriter, r *http.Request) {
+			var t store.CollectionTask
+			if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			view, err := d.Automation.SaveCollectionTask(r.Context(), &t)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, view)
+		})
+		r.Delete("/collections/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := d.Automation.DeleteCollectionTask(r.Context(), id); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+		r.Post("/collections/{id}/upload", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := r.ParseMultipartForm(64 << 20); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			file, header, err := r.FormFile("file")
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			defer file.Close()
+			view, err := d.Automation.UploadToCollection(
+				r.Context(),
+				id,
+				r.FormValue("period_key"),
+				r.FormValue("tag"),
+				header.Filename,
+				file,
+			)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, view)
+		})
+		r.Post("/collections/{id}/link-doc", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			var in struct {
+				PeriodKey string    `json:"period_key"`
+				Tag       string    `json:"tag"`
+				DocID     uuid.UUID `json:"doc_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			view, err := d.Automation.LinkDocToCollection(r.Context(), id, in.PeriodKey, in.Tag, in.DocID)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, view)
+		})
+		r.Delete("/collections/{id}/items/{itemID}", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			itemID, err := uuid.Parse(chi.URLParam(r, "itemID"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			view, err := d.Automation.RemoveCollectionItem(r.Context(), id, itemID)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, view)
+		})
+
+		// Report Groups
+		r.Get("/report-groups", func(w http.ResponseWriter, r *http.Request) {
+			list, err := d.Automation.ListReportGroups(r.Context())
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, list)
+		})
+		r.Post("/report-groups", func(w http.ResponseWriter, r *http.Request) {
+			var g store.ReportGroup
+			if err := json.NewDecoder(r.Body).Decode(&g); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			saved, err := d.Automation.SaveReportGroup(r.Context(), &g)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, saved)
+		})
+		r.Post("/report-groups/{id}/toggle", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			var in struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			saved, err := d.Automation.ToggleReportGroup(r.Context(), id, in.Enabled)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, saved)
+		})
+		r.Post("/report-groups/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			var in struct {
+				Reason string `json:"reason"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			start, err := d.Automation.StartReportGroupSession(r.Context(), id, in.Reason)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, start)
+		})
+		r.Get("/chat/sessions/{id}/live", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, d.Automation.GetLiveSession(chi.URLParam(r, "id")))
+		})
+		r.Get("/interactions", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, d.Automation.ListPendingInteractions())
+		})
+		r.Post("/interactions/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Answer string `json:"answer"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := d.Automation.ReplyInteraction(r.Context(), chi.URLParam(r, "id"), in.Answer); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+		r.Post("/interactions/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+			if err := d.Automation.CancelInteraction(r.Context(), chi.URLParam(r, "id")); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+		r.Delete("/report-groups/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := d.Automation.DeleteReportGroup(r.Context(), id); err != nil {
 				writeErr(w, 500, err)
 				return
 			}
@@ -606,16 +917,55 @@ func NewRouter(d Deps) http.Handler {
 			}
 			reqFmt := strings.ToLower(r.URL.Query().Get("format"))
 			if reqFmt == "" {
-				reqFmt = rec.Format
+				reqFmt = strings.ToLower(rec.Format)
+			}
+			if reqFmt == "ppt" {
+				reqFmt = "pptx"
 			}
 			dir := filepath.Dir(filepath.FromSlash(rec.RelPath))
 			abs := filepath.Join(d.Config.WorkspaceDir, dir, "report."+reqFmt)
 			if _, err := os.Stat(abs); err != nil {
-				writeErr(w, 404, err)
-				return
+				if strings.EqualFold(reqFmt, rec.Format) {
+					abs = filepath.Join(d.Config.WorkspaceDir, filepath.FromSlash(rec.RelPath))
+				}
+				if _, err2 := os.Stat(abs); err2 != nil {
+					writeErr(w, 404, err2)
+					return
+				}
 			}
 			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.%s"`, rec.SkillID, reqFmt))
 			http.ServeFile(w, r, abs)
+		})
+		r.Delete("/outputs/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			rec, err := d.Store.GetOutput(r.Context(), id)
+			if err != nil || rec == nil {
+				writeErr(w, 404, fmt.Errorf("output not found"))
+				return
+			}
+			allowedRoots := []string{filepath.Join(d.Config.WorkspaceDir, "outputs")}
+			if workspaces, err := d.Store.ListWorkspaces(r.Context()); err == nil {
+				for _, ws := range workspaces {
+					dir := strings.TrimSpace(ws.OutputDir)
+					if dir == "" {
+						continue
+					}
+					if !filepath.IsAbs(dir) {
+						dir = filepath.Join(d.Config.WorkspaceDir, filepath.FromSlash(dir))
+					}
+					allowedRoots = append(allowedRoots, dir)
+				}
+			}
+			removeOutputFiles(d.Config.WorkspaceDir, allowedRoots, rec)
+			if err := d.Store.DeleteOutput(r.Context(), id); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
 		})
 
 		// Harness Modular Plugins
@@ -1006,4 +1356,74 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func pathWithinRoot(target, root string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(root) == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(target)
+	cleanRoot := filepath.Clean(root)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func removeOutputFiles(workspaceDir string, allowedRoots []string, rec *store.OutputRecord) {
+	if rec == nil || strings.TrimSpace(rec.RelPath) == "" {
+		return
+	}
+	abs := strings.TrimSpace(rec.RelPath)
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(workspaceDir, filepath.FromSlash(abs))
+	}
+	abs = filepath.Clean(abs)
+
+	matchedRoot := ""
+	for _, root := range allowedRoots {
+		if pathWithinRoot(abs, root) {
+			matchedRoot = filepath.Clean(root)
+			break
+		}
+	}
+	if matchedRoot == "" {
+		return
+	}
+
+	_ = os.Remove(abs)
+
+	if strings.HasPrefix(strings.ToLower(filepath.Base(abs)), "report.") {
+		dir := filepath.Dir(abs)
+		extSeen := map[string]bool{}
+		candidates := make([]string, 0, len(rec.Formats)+2)
+		for _, f := range rec.Formats {
+			ext := strings.ToLower(strings.TrimSpace(f))
+			if ext == "markdown" {
+				ext = "md"
+			} else if ext == "ppt" {
+				ext = "pptx"
+			}
+			if ext != "" && !extSeen[ext] {
+				extSeen[ext] = true
+				candidates = append(candidates, ext)
+			}
+		}
+		for _, ext := range []string{"md", "html"} {
+			if !extSeen[ext] {
+				extSeen[ext] = true
+				candidates = append(candidates, ext)
+			}
+		}
+		for _, ext := range candidates {
+			cand := filepath.Join(dir, "report."+ext)
+			if pathWithinRoot(cand, matchedRoot) {
+				_ = os.Remove(cand)
+			}
+		}
+		if pathWithinRoot(dir, matchedRoot) {
+			_ = os.Remove(dir)
+		}
+	}
 }

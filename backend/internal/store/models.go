@@ -150,18 +150,109 @@ type GraphData struct {
 	Edges []GraphEdge `json:"edges"`
 }
 
+type RecurrenceRule struct {
+	Type       string `json:"type"`                   // none | daily | weekly | monthly | custom
+	Time       string `json:"time,omitempty"`         // "HH:MM"
+	Weekdays   []int  `json:"weekdays,omitempty"`     // 0=Sun..6=Sat
+	DayOfMonth int    `json:"day_of_month,omitempty"` // 1..31
+}
+
 type CalendarEvent struct {
-	ID        uuid.UUID       `json:"id"`
-	Title     string          `json:"title"`
-	Notes     string          `json:"notes"`
-	Kind      string          `json:"kind"` // reminder | skill_cron
-	StartAt   *time.Time      `json:"start_at,omitempty"`
-	CronExpr  string          `json:"cron_expr"`
-	SkillID   string          `json:"skill_id"`
-	Payload   json.RawMessage `json:"payload"`
-	Status    string          `json:"status"` // active | done | paused
-	LastRunAt *time.Time      `json:"last_run_at,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
+	ID         uuid.UUID       `json:"id"`
+	Title      string          `json:"title"`
+	Notes      string          `json:"notes"`
+	Kind       string          `json:"kind"` // reminder | skill_cron | scheduled_task | report_notice
+	StartAt    *time.Time      `json:"start_at,omitempty"`
+	EndAt      *time.Time      `json:"end_at,omitempty"`
+	CronExpr   string          `json:"cron_expr"`
+	Recurrence RecurrenceRule  `json:"recurrence"`
+	SkillID    string          `json:"skill_id"`
+	TaskID     *uuid.UUID      `json:"task_id,omitempty"`
+	SourceType string          `json:"source_type"` // manual | scheduled_task | collection | report_notice
+	Payload    json.RawMessage `json:"payload"`
+	Status     string          `json:"status"` // active | done | paused
+	LastRunAt  *time.Time      `json:"last_run_at,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+type SkillRefItem struct {
+	Kind string `json:"kind"` // scheduled_task | calendar_event | report_group
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type ScheduledTask struct {
+	ID             uuid.UUID      `json:"id"`
+	Name           string         `json:"name"`
+	Description    string         `json:"description"`
+	SkillID        string         `json:"skill_id"`
+	ReportGroupID  *uuid.UUID     `json:"report_group_id,omitempty"`
+	Recurrence     RecurrenceRule `json:"recurrence"`
+	CronExpr       string         `json:"cron_expr"`
+	Enabled        bool           `json:"enabled"`
+	ShowInCalendar bool           `json:"show_in_calendar"`
+	LastRunAt      *time.Time     `json:"last_run_at,omitempty"`
+	LastStatus     string         `json:"last_status"`
+	LastMessage    string         `json:"last_message"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
+type CollectionTask struct {
+	ID               uuid.UUID `json:"id"`
+	Name             string    `json:"name"`
+	Description      string    `json:"description"`
+	VaultDir         string    `json:"vault_dir"`
+	CycleType        string    `json:"cycle_type"` // monthly | yearly | custom
+	WindowStartDay   int       `json:"window_start_day"`
+	WindowEndDay     int       `json:"window_end_day"`
+	StartDate        string    `json:"start_date"`
+	EndDate          string    `json:"end_date"`
+	RemindDaysBefore int       `json:"remind_days_before"`
+	RemindTime       string    `json:"remind_time"`
+	RequirementMode  string    `json:"requirement_mode"` // fixed_tags | year_months
+	RequiredTags     []string  `json:"required_tags"`
+	ShowInCalendar   bool      `json:"show_in_calendar"`
+	Enabled          bool      `json:"enabled"`
+	LastRemindedKey  string    `json:"last_reminded_key"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type CollectionItem struct {
+	ID         uuid.UUID `json:"id"`
+	TaskID     uuid.UUID `json:"task_id"`
+	PeriodKey  string    `json:"period_key"`
+	Tag        string    `json:"tag"`
+	DocID      uuid.UUID `json:"doc_id"`
+	DocTitle   string    `json:"doc_title"`
+	DocRelPath string    `json:"doc_rel_path"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type ReportGroup struct {
+	ID                  uuid.UUID      `json:"id"`
+	Name                string         `json:"name"`
+	Description         string         `json:"description"`
+	SkillID             string         `json:"skill_id"`
+	SourceMode          string         `json:"source_mode"` // collection | folder | files | mixed
+	CollectionTaskID    *uuid.UUID     `json:"collection_task_id,omitempty"`
+	SourceFolder        string         `json:"source_folder"`
+	SourceDocIDs        []uuid.UUID    `json:"source_doc_ids"`
+	TriggerMode         string         `json:"trigger_mode"` // on_complete | scheduled | both | manual
+	Recurrence          RecurrenceRule `json:"recurrence"`
+	CronExpr            string         `json:"cron_expr"`
+	OutputDir           string         `json:"output_dir"`
+	OutputFormats       []string       `json:"output_formats"`
+	Enabled             bool           `json:"enabled"`
+	LastRunAt           *time.Time     `json:"last_run_at,omitempty"`
+	LastOutputID        *uuid.UUID     `json:"last_output_id,omitempty"`
+	LastSessionID       *uuid.UUID     `json:"last_session_id,omitempty"`
+	LastTriggerReason   string         `json:"last_trigger_reason"`
+	LastTriggeredPeriod string         `json:"last_triggered_period"`
+	LastStatus          string         `json:"last_status"`
+	CreatedAt           time.Time      `json:"created_at"`
+	UpdatedAt           time.Time      `json:"updated_at"`
 }
 
 type SlotMatchRule struct {

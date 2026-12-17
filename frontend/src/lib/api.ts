@@ -117,17 +117,166 @@ export interface GraphData {
   edges: { source: string; target: string }[]
 }
 
+export interface RecurrenceRule {
+  type: 'none' | 'daily' | 'weekly' | 'monthly' | 'custom'
+  time?: string
+  weekdays?: number[]
+  day_of_month?: number
+}
+
 export interface CalendarEvent {
   id: string
   title: string
   notes: string
-  kind: 'reminder' | 'skill_cron'
+  kind: 'reminder' | 'skill_cron' | 'scheduled_task' | 'report_notice'
   start_at?: string
+  end_at?: string
   cron_expr: string
+  recurrence?: RecurrenceRule
   skill_id: string
+  task_id?: string
+  source_type?: 'manual' | 'scheduled_task' | 'collection' | 'report_notice'
+  payload?: Record<string, any>
   status: 'active' | 'done' | 'paused'
   last_run_at?: string
   created_at: string
+}
+
+export interface SkillRefItem {
+  kind: 'scheduled_task' | 'calendar_event' | 'report_group'
+  id: string
+  name: string
+}
+
+export interface ScheduledTask {
+  id: string
+  name: string
+  description: string
+  skill_id: string
+  report_group_id?: string
+  recurrence: RecurrenceRule
+  cron_expr: string
+  enabled: boolean
+  show_in_calendar: boolean
+  last_run_at?: string
+  last_status: string
+  last_message: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CollectionTask {
+  id: string
+  name: string
+  description: string
+  vault_dir: string
+  cycle_type: 'monthly' | 'yearly' | 'custom'
+  window_start_day: number
+  window_end_day: number
+  start_date: string
+  end_date: string
+  remind_days_before: number
+  remind_time: string
+  requirement_mode: 'fixed_tags' | 'year_months'
+  required_tags: string[]
+  show_in_calendar: boolean
+  enabled: boolean
+  last_reminded_key: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CollectionItem {
+  id: string
+  task_id: string
+  period_key: string
+  tag: string
+  doc_id: string
+  doc_title: string
+  doc_rel_path: string
+  created_at: string
+}
+
+export interface CollectionTagStatus {
+  tag: string
+  completed: boolean
+  items: CollectionItem[]
+}
+
+export interface CollectionTaskView {
+  task: CollectionTask
+  period_key: string
+  required_tags: string[]
+  tag_statuses: CollectionTagStatus[]
+  completed_count: number
+  total_count: number
+  is_complete: boolean
+  window_label: string
+  deadline_date: string
+}
+
+export interface ReportGroup {
+  id: string
+  name: string
+  description: string
+  skill_id: string
+  source_mode: 'collection' | 'folder' | 'files' | 'mixed'
+  collection_task_id?: string
+  source_folder: string
+  source_doc_ids: string[]
+  trigger_mode: 'on_complete' | 'scheduled' | 'both' | 'manual'
+  recurrence: RecurrenceRule
+  cron_expr: string
+  output_dir: string
+  output_formats: string[]
+  enabled: boolean
+  last_run_at?: string
+  last_output_id?: string
+  last_session_id?: string
+  last_trigger_reason: string
+  last_triggered_period: string
+  last_status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface LiveToolStep {
+  name: string
+  done?: boolean
+  duration_ms?: number
+}
+
+export interface PendingInteraction {
+  id: string
+  session_id: string
+  group_id: string
+  group_name: string
+  kind: 'tool_ask' | 'followup'
+  title: string
+  question: string
+  options: string[]
+  allow_custom: boolean
+  placeholder?: string
+  created_at: string
+}
+
+export interface LiveSessionState {
+  session_id: string
+  group_id?: string
+  group_name?: string
+  streaming: boolean
+  status: string
+  thinking_content: string
+  live_content: string
+  active_tools: LiveToolStep[]
+  pending_interaction?: PendingInteraction
+}
+
+export interface ReportGroupRunStart {
+  session_id: string
+  group_id: string
+  group_name: string
+  status: string
 }
 
 export interface SkillSlotSpec {
@@ -180,6 +329,9 @@ export interface SkillStatusView {
   total_required: number
   is_ready: boolean
   missing_labels: string[]
+  references?: SkillRefItem[]
+  scheduled_ref_count?: number
+  report_group_ref_count?: number
 }
 
 export interface WorkflowRun {
@@ -385,6 +537,16 @@ export async function getApiBase(): Promise<string> {
   return cachedBase
 }
 
+export class ApiError extends Error {
+  status: number
+  data?: any
+  constructor(message: string, status: number, data?: any) {
+    super(message)
+    this.status = status
+    this.data = data
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const base = await getApiBase()
   const res = await fetch(`${base}/api/v1${path}`, {
@@ -396,7 +558,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }))
-    throw new Error(err.error || res.statusText)
+    throw new ApiError(err.error || res.statusText, res.status, err)
   }
   return res.json()
 }
@@ -421,6 +583,9 @@ export const api = {
       body: JSON.stringify({ adapter, base_url, api_key }),
     }),
 
+  listVaultDirs: () => req<string[]>('/vault/dirs'),
+  createVaultDir: (path: string) =>
+    req<{ path: string; dirs: string[] }>('/vault/dirs', { method: 'POST', body: JSON.stringify({ path }) }),
   listDocuments: (kind = '', tag = '') =>
     req<DocumentItem[]>(`/vault/documents?kind=${encodeURIComponent(kind)}&tag=${encodeURIComponent(tag)}`),
   searchVault: (q: string, kind = '') =>
@@ -474,6 +639,46 @@ export const api = {
   assignSlotDoc: (skillID: string, slotKey: string, docID: string) =>
     req<SkillStatusView>(`/skills/${skillID}/slots/${slotKey}`, { method: 'POST', body: JSON.stringify({ doc_id: docID }) }),
   runSkill: (skillID: string) => req<WorkflowRun>(`/skills/${skillID}/run`, { method: 'POST' }),
+
+  listSchedules: () => req<ScheduledTask[]>('/schedules'),
+  saveSchedule: (t: Partial<ScheduledTask>) =>
+    req<ScheduledTask>('/schedules', { method: 'POST', body: JSON.stringify(t) }),
+  toggleSchedule: (id: string, enabled: boolean) =>
+    req<ScheduledTask>(`/schedules/${id}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
+  runSchedule: (id: string) => req<any>(`/schedules/${id}/run`, { method: 'POST' }),
+  deleteSchedule: (id: string) => req<{ ok: boolean }>(`/schedules/${id}`, { method: 'DELETE' }),
+
+  listCollections: () => req<CollectionTaskView[]>('/collections'),
+  saveCollection: (t: Partial<CollectionTask>) =>
+    req<CollectionTaskView>('/collections', { method: 'POST', body: JSON.stringify(t) }),
+  deleteCollection: (id: string) => req<{ ok: boolean }>(`/collections/${id}`, { method: 'DELETE' }),
+  uploadToCollection: async (id: string, file: File, opts?: { period_key?: string; tag?: string }) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (opts?.period_key) fd.append('period_key', opts.period_key)
+    if (opts?.tag) fd.append('tag', opts.tag)
+    return req<CollectionTaskView>(`/collections/${id}/upload`, { method: 'POST', body: fd })
+  },
+  linkDocToCollection: (id: string, payload: { period_key?: string; tag?: string; doc_id: string }) =>
+    req<CollectionTaskView>(`/collections/${id}/link-doc`, { method: 'POST', body: JSON.stringify(payload) }),
+  deleteCollectionItem: (taskID: string, itemID: string) =>
+    req<CollectionTaskView>(`/collections/${taskID}/items/${itemID}`, { method: 'DELETE' }),
+
+  listReportGroups: () => req<ReportGroup[]>('/report-groups'),
+  saveReportGroup: (g: Partial<ReportGroup>) =>
+    req<ReportGroup>('/report-groups', { method: 'POST', body: JSON.stringify(g) }),
+  toggleReportGroup: (id: string, enabled: boolean) =>
+    req<ReportGroup>(`/report-groups/${id}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
+  runReportGroup: (id: string, reason = '') =>
+    req<ReportGroupRunStart>(`/report-groups/${id}/run`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  deleteReportGroup: (id: string) => req<{ ok: boolean }>(`/report-groups/${id}`, { method: 'DELETE' }),
+
+  getSessionLive: (sessionID: string) => req<LiveSessionState>(`/chat/sessions/${sessionID}/live`),
+  listInteractions: () => req<PendingInteraction[]>('/interactions'),
+  replyInteraction: (id: string, answer: string) =>
+    req<{ ok: boolean }>(`/interactions/${id}/reply`, { method: 'POST', body: JSON.stringify({ answer }) }),
+  cancelInteraction: (id: string) =>
+    req<{ ok: boolean }>(`/interactions/${id}/cancel`, { method: 'POST' }),
   listRuns: () => req<WorkflowRun[]>('/runs'),
   resumeRun: (runID: string, feedback = '') =>
     req<WorkflowRun>(`/runs/${runID}/resume`, { method: 'POST', body: JSON.stringify({ feedback }) }),
@@ -485,6 +690,7 @@ export const api = {
     const base = await getApiBase()
     return `${base}/api/v1/outputs/${id}/download?format=${encodeURIComponent(format)}`
   },
+  deleteOutput: (id: string) => req<{ ok: boolean }>(`/outputs/${id}`, { method: 'DELETE' }),
 
   listHarness: () => req<HarnessPlugin[]>('/harness/registry'),
   proposeHarness: (spec: unknown) => req<HarnessPlugin>('/harness/propose', { method: 'POST', body: JSON.stringify(spec) }),

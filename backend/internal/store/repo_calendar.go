@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -9,7 +10,7 @@ import (
 
 func (s *Store) ListCalendarEvents(ctx context.Context, status string) ([]CalendarEvent, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id, title, notes, kind, start_at, cron_expr, skill_id, payload, status, last_run_at, created_at
+		SELECT id, title, notes, kind, start_at, end_at, cron_expr, recurrence, skill_id, task_id, source_type, payload, status, last_run_at, created_at
 		FROM calendar_events
 		WHERE ($1 = '' OR status = $1)
 		ORDER BY COALESCE(start_at, created_at) ASC
@@ -22,8 +23,22 @@ func (s *Store) ListCalendarEvents(ctx context.Context, status string) ([]Calend
 	out := make([]CalendarEvent, 0)
 	for rows.Next() {
 		var e CalendarEvent
-		if err := rows.Scan(&e.ID, &e.Title, &e.Notes, &e.Kind, &e.StartAt, &e.CronExpr, &e.SkillID, &e.Payload, &e.Status, &e.LastRunAt, &e.CreatedAt); err != nil {
+		var recRaw []byte
+		if err := rows.Scan(
+			&e.ID, &e.Title, &e.Notes, &e.Kind, &e.StartAt, &e.EndAt,
+			&e.CronExpr, &recRaw, &e.SkillID, &e.TaskID, &e.SourceType,
+			&e.Payload, &e.Status, &e.LastRunAt, &e.CreatedAt,
+		); err != nil {
 			return nil, err
+		}
+		if len(recRaw) > 0 {
+			_ = json.Unmarshal(recRaw, &e.Recurrence)
+		}
+		if e.Recurrence.Type == "" {
+			e.Recurrence.Type = "none"
+		}
+		if e.SourceType == "" {
+			e.SourceType = "manual"
 		}
 		out = append(out, e)
 	}
@@ -43,19 +58,33 @@ func (s *Store) UpsertCalendarEvent(ctx context.Context, e *CalendarEvent) error
 	if e.Kind == "" {
 		e.Kind = "reminder"
 	}
-	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO calendar_events (id, title, notes, kind, start_at, cron_expr, skill_id, payload, status, last_run_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	if e.Recurrence.Type == "" {
+		e.Recurrence.Type = "none"
+	}
+	if e.SourceType == "" {
+		e.SourceType = "manual"
+	}
+	recRaw, err := json.Marshal(e.Recurrence)
+	if err != nil {
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, `
+		INSERT INTO calendar_events (id, title, notes, kind, start_at, end_at, cron_expr, recurrence, skill_id, task_id, source_type, payload, status, last_run_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		ON CONFLICT (id) DO UPDATE SET
 			title = EXCLUDED.title,
 			notes = EXCLUDED.notes,
 			kind = EXCLUDED.kind,
 			start_at = EXCLUDED.start_at,
+			end_at = EXCLUDED.end_at,
 			cron_expr = EXCLUDED.cron_expr,
+			recurrence = EXCLUDED.recurrence,
 			skill_id = EXCLUDED.skill_id,
+			task_id = EXCLUDED.task_id,
+			source_type = EXCLUDED.source_type,
 			payload = EXCLUDED.payload,
 			status = EXCLUDED.status
-	`, e.ID, e.Title, e.Notes, e.Kind, e.StartAt, e.CronExpr, e.SkillID, e.Payload, e.Status, e.LastRunAt)
+	`, e.ID, e.Title, e.Notes, e.Kind, e.StartAt, e.EndAt, e.CronExpr, recRaw, e.SkillID, e.TaskID, e.SourceType, e.Payload, e.Status, e.LastRunAt)
 	return err
 }
 

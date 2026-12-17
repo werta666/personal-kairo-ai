@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -262,17 +263,18 @@ func (s *Service) IndexFile(ctx context.Context, absPath string, emitHook bool) 
 	return doc, nil
 }
 
-// ArchiveUpload saves an uploaded stream into library/ (or inbox/) and indexes it immediately.
+// ArchiveUpload saves an uploaded stream into library/ (or memory/ or inbox/, including subdirectories) and indexes it immediately.
 func (s *Service) ArchiveUpload(ctx context.Context, targetFolder, filename string, r io.Reader) (*store.Document, error) {
-	if targetFolder != "inbox" && targetFolder != "memory" {
-		targetFolder = "library"
+	normDir, err := NormalizeVaultDir(targetFolder)
+	if err != nil {
+		normDir = "library"
 	}
 	cleanName := filepath.Base(strings.TrimSpace(filename))
 	if cleanName == "" || cleanName == "." || cleanName == ".." {
 		return nil, fmt.Errorf("invalid filename")
 	}
-	destDir := filepath.Join(s.workspaceDir, targetFolder)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	destDir, err := s.EnsureDir(normDir)
+	if err != nil {
 		return nil, err
 	}
 	destPath := filepath.Join(destDir, cleanName)
@@ -284,6 +286,71 @@ func (s *Service) ArchiveUpload(ctx context.Context, targetFolder, filename stri
 		return nil, err
 	}
 	return s.IndexFile(ctx, destPath, true)
+}
+
+// NormalizeVaultDir validates and normalizes a relative vault directory under library/, memory/, or inbox/.
+func NormalizeVaultDir(relDir string) (string, error) {
+	s := strings.TrimSpace(strings.ReplaceAll(relDir, "\\", "/"))
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return "library", nil
+	}
+	clean := filepath.ToSlash(filepath.Clean(s))
+	if clean == "." || strings.Contains(clean, "..") {
+		return "", fmt.Errorf("invalid vault dir: %s", relDir)
+	}
+	root := strings.SplitN(clean, "/", 2)[0]
+	if root != "library" && root != "memory" && root != "inbox" {
+		return "", fmt.Errorf("vault dir must be inside library/, memory/, or inbox/: %s", relDir)
+	}
+	return clean, nil
+}
+
+// EnsureDir creates a vault subdirectory under workspaceDir and registers it with fsnotify watcher.
+func (s *Service) EnsureDir(relDir string) (string, error) {
+	norm, err := NormalizeVaultDir(relDir)
+	if err != nil {
+		return "", err
+	}
+	abs := filepath.Join(s.workspaceDir, filepath.FromSlash(norm))
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return "", err
+	}
+	if s.watcher != nil {
+		_ = s.watcher.Add(abs)
+	}
+	return abs, nil
+}
+
+// ListDirs lists all directories under library/ and memory/ (always including both roots).
+func (s *Service) ListDirs() ([]string, error) {
+	seen := map[string]bool{
+		"library": true,
+		"memory":  true,
+	}
+	for _, rootName := range []string{"library", "memory"} {
+		root := filepath.Join(s.workspaceDir, rootName)
+		_ = os.MkdirAll(root, 0o755)
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			if strings.HasPrefix(d.Name(), ".") && p != root {
+				return filepath.SkipDir
+			}
+			rel, rErr := filepath.Rel(s.workspaceDir, p)
+			if rErr == nil {
+				seen[filepath.ToSlash(rel)] = true
+			}
+			return nil
+		})
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // ReadMemoryNote reads a markdown note under workspace/memory/.

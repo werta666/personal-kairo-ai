@@ -6,8 +6,11 @@ import { DropZonePill } from './components/DropZonePill'
 import { ToastBanner } from './components/ToastBanner'
 import { SettingsModal } from './components/SettingsModal'
 import { WorkspacePickerModal } from './components/WorkspacePickerModal'
+import { InteractionModal } from './components/InteractionModal'
 import { ChatHomeView } from './features/chat/ChatHomeView'
 import { CalendarView } from './features/calendar/CalendarView'
+import { SchedulesView } from './features/schedules/SchedulesView'
+import { CollectionsView } from './features/collections/CollectionsView'
 import { VaultView } from './features/vault/VaultView'
 import { SkillsView } from './features/skills/SkillsView'
 import { OutputsView } from './features/outputs/OutputsView'
@@ -91,6 +94,8 @@ export function App() {
             <>
               {activeNav === 'chat' && <ChatHomeView />}
               {activeNav === 'calendar' && <CalendarView />}
+              {activeNav === 'schedules' && <SchedulesView />}
+              {activeNav === 'collections' && <CollectionsView />}
               {activeNav === 'vault' && <VaultView />}
               {activeNav === 'skills' && <SkillsView />}
               {activeNav === 'outputs' && <OutputsView />}
@@ -106,6 +111,7 @@ export function App() {
       <CommandPalette />
       <SettingsModal />
       <WorkspacePickerModal />
+      <InteractionModal />
     </div>
   )
 }

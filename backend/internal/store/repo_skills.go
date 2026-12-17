@@ -10,7 +10,31 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func normalizeSkillSlices(sk *Skill) {
+	if sk == nil {
+		return
+	}
+	if sk.Slots == nil {
+		sk.Slots = []SkillSlotSpec{}
+	}
+	for i := range sk.Slots {
+		if sk.Slots[i].Match.Ext == nil {
+			sk.Slots[i].Match.Ext = []string{}
+		}
+		if sk.Slots[i].Match.NameContains == nil {
+			sk.Slots[i].Match.NameContains = []string{}
+		}
+	}
+	if sk.Workflow.Steps == nil {
+		sk.Workflow.Steps = []WorkflowStepSpec{}
+	}
+	if sk.Output.Formats == nil {
+		sk.Output.Formats = []string{}
+	}
+}
+
 func (s *Store) UpsertSkill(ctx context.Context, sk *Skill) error {
+	normalizeSkillSlices(sk)
 	slotsJSON, err := json.Marshal(sk.Slots)
 	if err != nil {
 		return err
@@ -60,6 +84,7 @@ func (s *Store) ListSkills(ctx context.Context) ([]Skill, error) {
 		_ = json.Unmarshal(slotsRaw, &sk.Slots)
 		_ = json.Unmarshal(wfRaw, &sk.Workflow)
 		_ = json.Unmarshal(outRaw, &sk.Output)
+		normalizeSkillSlices(&sk)
 		out = append(out, sk)
 	}
 	return out, rows.Err()
@@ -81,6 +106,7 @@ func (s *Store) GetSkill(ctx context.Context, id string) (*Skill, error) {
 	_ = json.Unmarshal(slotsRaw, &sk.Slots)
 	_ = json.Unmarshal(wfRaw, &sk.Workflow)
 	_ = json.Unmarshal(outRaw, &sk.Output)
+	normalizeSkillSlices(&sk)
 	return &sk, nil
 }
 
@@ -286,4 +312,20 @@ func (s *Store) GetOutput(ctx context.Context, id uuid.UUID) (*OutputRecord, err
 		return nil, err
 	}
 	return &o, nil
+}
+
+func (s *Store) DeleteOutput(ctx context.Context, id uuid.UUID) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE report_groups SET last_output_id = NULL WHERE last_output_id = $1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM outputs WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
