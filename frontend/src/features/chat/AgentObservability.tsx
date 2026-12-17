@@ -9,6 +9,8 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  PanelBottom,
+  PanelRight,
 } from 'lucide-react'
 import type { ChatTelemetry, SessionTelemetrySummary } from '../../lib/api'
 
@@ -29,7 +31,7 @@ type TipRow = { label: string; value: ReactNode }
 // Hover card above a bar segment (pure CSS hover via .group > .kairo-tip).
 function HoverTip({ rows, footer }: { rows: TipRow[]; footer: string }) {
   return (
-    <div className="kairo-tip absolute bottom-full left-1/2 z-40 mb-2.5 w-64 rounded-2xl border border-white/10 bg-[#1c1c1f]/95 p-3.5 text-left shadow-[0_18px_48px_rgba(0,0,0,0.5)] backdrop-blur-md">
+    <div className="kairo-tip absolute bottom-full left-1/2 z-40 mb-2.5 w-64 rounded-2xl border border-white/10 bg-[#1c1c1f] p-3.5 text-left shadow-[0_8px_22px_rgba(0,0,0,0.4)]">
       <div className="space-y-2">
         {rows.map((r) => (
           <div key={r.label} className="flex items-center justify-between gap-3 text-[12px]">
@@ -71,7 +73,9 @@ export function AgentTelemetryBar({ items, summary, streaming, liveStatus, model
       ? `调用 ${liveStatus.slice(5)}`
       : liveStatus === 'streaming'
         ? '生成中'
-        : '推理中'
+        : liveStatus === 'context_compressed'
+          ? '已自动压缩上下文'
+          : '推理中'
     : hasErrors
       ? '有异常'
       : '就绪'
@@ -82,7 +86,7 @@ export function AgentTelemetryBar({ items, summary, streaming, liveStatus, model
     }`
 
   return (
-    <div className="flex justify-center border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-1.5 select-none">
+    <div className="flex justify-center px-4 py-1.5 select-none">
       <div className="flex flex-wrap items-center gap-1 text-[11.5px] text-[var(--text-secondary)] tabular-nums">
         {/* Status */}
         <button type="button" onClick={() => onOpen('all')} className={seg('all')}>
@@ -176,12 +180,16 @@ export function AgentObservabilityPanel({
   streaming,
   initialTab = 'all',
   onClose,
+  dock = 'bottom',
+  onToggleDock,
 }: {
   items: ChatTelemetry[]
   summary: SessionTelemetrySummary | null
   streaming: boolean
   initialTab?: ObsTab
   onClose: () => void
+  dock?: 'bottom' | 'right'
+  onToggleDock?: () => void
 }) {
   const [tab, setTab] = useState<ObsTab>(initialTab)
   const [expandedRound, setExpandedRound] = useState<number | null>(null)
@@ -204,9 +212,17 @@ export function AgentObservabilityPanel({
     { key: 'tool_outputs', label: '工具返回', val: bd.tool_outputs, color: '#f59e0b' },
   ]
 
+  const rightDock = dock === 'right'
+
   return (
-    <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-chrome)] px-5 py-4">
-      <div className="mx-auto max-w-[820px] space-y-3.5">
+    <div
+      className={
+        rightDock
+          ? 'h-full overflow-y-auto bg-[var(--bg-surface)] px-4 py-4'
+          : 'max-h-[58vh] overflow-y-auto bg-[var(--bg-chrome)] px-5 py-4'
+      }
+    >
+      <div className={rightDock ? 'space-y-3.5' : 'mx-auto max-w-[820px] space-y-3.5'}>
         {/* Top bar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -238,9 +254,21 @@ export function AgentObservabilityPanel({
                 {t === 'all' ? '核心全景' : t === 'trace' ? '运作轨迹' : '上下文趋势'}
               </button>
             ))}
+            {onToggleDock && (
+              <button
+                type="button"
+                onClick={onToggleDock}
+                title={rightDock ? '切换为底部弹出' : '停靠到右侧面板'}
+                className="ml-1 rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              >
+                {rightDock ? <PanelBottom className="h-4 w-4" /> : <PanelRight className="h-4 w-4" />}
+              </button>
+            )}
             <button
+              type="button"
               onClick={onClose}
-              className="ml-1 rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              title="关闭洞察面板"
+              className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -276,7 +304,7 @@ export function AgentObservabilityPanel({
             </div>
 
             {/* 6 Apple KPI tiles */}
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <div className={rightDock ? 'grid grid-cols-2 gap-2.5' : 'grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6'}>
               <MetricTile label="上下文占用" value={`${ctxPct.toFixed(1)}%`} sub={`${formatTokens(ctxUsed)} / ${formatTokens(ctxWindow)}`} />
               <MetricTile label="距压缩阈值" value={formatTokens(distToCompress)} sub="阈值 78%" />
               <MetricTile label="缓存命中率" value={`${(summary?.cache_hit_rate ?? 0).toFixed(1)}%`} sub={`命中 ${formatTokens(summary?.cached_tokens ?? 0)}`} />

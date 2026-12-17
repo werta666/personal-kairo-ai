@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   X,
   FolderOpen,
@@ -14,12 +14,17 @@ import {
   Image as ImageIcon,
   Trash2,
   Zap,
+  MessageSquare,
+  RotateCcw,
+  Lock,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react'
 import { api, getWailsBridge, type LLMModelConfig, type LLMProvider } from '../lib/api'
 import { useAppStore } from '../store/useAppStore'
 import { ReasoningSlider } from './ReasoningSlider'
 
-type SettingsTab = 'providers' | 'general' | 'harness'
+type SettingsTab = 'providers' | 'system' | 'general' | 'harness'
 
 const ADAPTER_OPTIONS = [
   { value: 'openai_compat', label: 'OpenAI 兼容 / 第三方网关' },
@@ -70,6 +75,17 @@ export function SettingsModal() {
   const [themeVal, setThemeVal] = useState('dark')
   const [autoPropose, setAutoPropose] = useState(true)
 
+  // 系统提示词：自定义补充编辑 + 内置核心提示词查看 + token 预估
+  const [systemDraft, setSystemDraft] = useState('')
+  const [corePrompt, setCorePrompt] = useState('')
+  const [coreTokens, setCoreTokens] = useState(0)
+  const [promptExpanded, setPromptExpanded] = useState(false)
+  const [promptLoading, setPromptLoading] = useState(false)
+  const customTokens = useMemo(() => {
+    const n = Array.from(systemDraft).length
+    return n === 0 ? 0 : Math.max(1, Math.ceil(n / 2))
+  }, [systemDraft])
+
   useEffect(() => {
     if (!settingsOpen) return
     setThemeVal(settings?.theme || 'dark')
@@ -80,6 +96,25 @@ export function SettingsModal() {
     setDraft(found ? structuredClone(found) : null)
     setTestResult(null)
   }, [settingsOpen, providers, activeProviderID, settings])
+
+  // 打开设置时拉取内置核心提示词与当前自定义提示词
+  useEffect(() => {
+    if (!settingsOpen) return
+    setPromptExpanded(false)
+    setPromptLoading(true)
+    api
+      .getSystemPrompt()
+      .then((res) => {
+        setCorePrompt(res.core_prompt || '')
+        setCoreTokens(res.core_tokens || 0)
+        setSystemDraft(res.custom_prompt || '')
+      })
+      .catch(() => {
+        setSystemDraft(settings?.system_prompt || '')
+      })
+      .finally(() => setPromptLoading(false))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsOpen])
 
   if (!settingsOpen) return null
 
@@ -204,6 +239,7 @@ export function SettingsModal() {
         ...settings,
         theme: themeVal,
         harness_auto_propose: autoPropose,
+        system_prompt: systemDraft,
       })
       setTheme(themeVal as 'light' | 'dark' | 'system')
       await bootstrap()
@@ -216,67 +252,96 @@ export function SettingsModal() {
     }
   }
 
+  const saveSystemPrompt = async () => {
+    if (!settings) return
+    setSaving(true)
+    try {
+      await api.saveSettings({
+        ...settings,
+        theme: themeVal,
+        harness_auto_propose: autoPropose,
+        system_prompt: systemDraft.trim(),
+      })
+      await bootstrap()
+      pushToast({
+        title: '系统提示词已保存',
+        body: `预计每轮注入约 ${coreTokens + customTokens} tok`,
+        kind: 'success',
+      })
+    } catch (err: any) {
+      pushToast({ title: '保存失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const activePluginsCount = plugins.filter((p) => p.status === 'active').length
   const stagingPluginsCount = plugins.filter((p) => p.status === 'staging').length
+  const navClass = (active: boolean) =>
+    `flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[12.5px] font-medium transition ${
+      active
+        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+        : 'text-[var(--text-secondary)] hover:bg-black/[0.04] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.05]'
+    }`
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onClick={() => setSettingsOpen(false)}
     >
       <div
-        className="flex h-[640px] w-full max-w-4xl overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-float)]"
+        className="flex h-[640px] w-full max-w-[880px] overflow-hidden rounded-[22px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[0_14px_36px_rgba(0,0,0,0.35)]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left System Settings Sidebar */}
-        <div className="flex w-48 shrink-0 flex-col justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-3.5">
+        <div className="flex w-[190px] shrink-0 flex-col justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-3">
           <div>
-            <div className="mb-4 px-2">
-              <div className="text-[15px] font-semibold">Kairo 设置</div>
-              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">模型、工作区与自拓展</div>
+            <div className="mb-3.5 px-2 pt-1">
+              <div className="text-[14.5px] font-semibold tracking-tight">Kairo 设置</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--text-secondary)]">模型、提示词与工作区</div>
             </div>
             <div className="space-y-1">
-              <button
-                onClick={() => setTab('providers')}
-                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
-                  tab === 'providers' ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5'
-                }`}
-              >
-                <Cpu className="h-4 w-4" /> 模型与服务商
+              <button onClick={() => setTab('providers')} className={navClass(tab === 'providers')}>
+                <Cpu className={`h-3.5 w-3.5 ${tab === 'providers' ? 'text-[var(--accent)]' : ''}`} /> 模型与服务商
               </button>
-              <button
-                onClick={() => setTab('general')}
-                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
-                  tab === 'general' ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5'
-                }`}
-              >
-                <Sliders className="h-4 w-4" /> 外观与工作区
+              <button onClick={() => setTab('system')} className={navClass(tab === 'system')}>
+                <MessageSquare className={`h-3.5 w-3.5 ${tab === 'system' ? 'text-[var(--accent)]' : ''}`} /> 系统提示词
               </button>
-              <button
-                onClick={() => setTab('harness')}
-                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
-                  tab === 'harness' ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-black/5 hover:text-[var(--text-primary)] dark:hover:bg-white/5'
-                }`}
-              >
-                <Sparkles className="h-4 w-4" /> AI 自我拓展
+              <button onClick={() => setTab('general')} className={navClass(tab === 'general')}>
+                <Sliders className={`h-3.5 w-3.5 ${tab === 'general' ? 'text-[var(--accent)]' : ''}`} /> 外观与工作区
+              </button>
+              <button onClick={() => setTab('harness')} className={navClass(tab === 'harness')}>
+                <Sparkles className={`h-3.5 w-3.5 ${tab === 'harness' ? 'text-[var(--accent)]' : ''}`} /> AI 自我拓展
               </button>
             </div>
           </div>
 
-          <button onClick={() => setSettingsOpen(false)} className="apple-btn-secondary w-full py-1.5 text-[12px]">
+          <button onClick={() => setSettingsOpen(false)} className="apple-btn-secondary w-full py-1.5 text-[11.5px]">
             完成关闭
           </button>
         </div>
 
         {/* Main Content */}
         <div className="flex flex-1 flex-col overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-3.5">
-            <div className="text-[15px] font-semibold">
-              {tab === 'providers' && '模型服务商与多模态 / 思考能力适配'}
-              {tab === 'general' && '外观与 Local-First 工作区'}
-              {tab === 'harness' && 'AI 自我模块化拓展（DeepSeek Harness）'}
+          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3">
+            <div>
+              <div className="text-[14px] font-semibold tracking-tight">
+                {tab === 'providers' && '模型服务商'}
+                {tab === 'system' && '系统提示词'}
+                {tab === 'general' && '外观与工作区'}
+                {tab === 'harness' && 'AI 自我拓展'}
+              </div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                {tab === 'providers' && '配置服务商、模型能力与思考等级'}
+                {tab === 'system' && '查看内置提示词，编辑自定义指令并预估每轮注入开销'}
+                {tab === 'general' && '外观主题与 Local-First 本地工作区'}
+                {tab === 'harness' && 'AI 自我模块化拓展（DeepSeek Harness）'}
+              </div>
             </div>
-            <button onClick={() => setSettingsOpen(false)} className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-black/5 dark:hover:bg-white/10">
+            <button
+              onClick={() => setSettingsOpen(false)}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            >
               <X className="h-4 w-4" />
             </button>
           </div>
@@ -284,7 +349,7 @@ export function SettingsModal() {
           {tab === 'providers' && (
             <div className="flex min-h-0 flex-1 overflow-hidden">
               {/* Provider List */}
-              <div className="flex w-52 shrink-0 flex-col justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <div className="flex w-48 shrink-0 flex-col justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5">
                 <div className="space-y-1 overflow-y-auto">
                   {providers.map((p) => {
                     const isSel = selectedProvID === p.id
@@ -322,7 +387,7 @@ export function SettingsModal() {
 
               {/* Provider & Model Editor */}
               {draft && (
-                <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                <div className="flex-1 space-y-3.5 overflow-y-auto p-4">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">服务商名称</label>
@@ -682,54 +747,177 @@ export function SettingsModal() {
             </div>
           )}
 
-          {tab === 'general' && (
-            <div className="flex flex-1 flex-col justify-between p-6">
-              <div className="space-y-5">
-                <div>
-                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">外观主题</label>
-                  <select
-                    value={themeVal}
-                    onChange={(e) => setThemeVal(e.target.value)}
-                    className="apple-input w-64 px-3 py-2 text-[13px]"
-                  >
-                    <option value="dark">深色专注</option>
-                    <option value="light">浅色简洁</option>
-                    <option value="system">跟随系统</option>
-                  </select>
+          {tab === 'system' && (
+            <div className="flex flex-1 flex-col justify-between overflow-hidden p-5">
+              <div className="flex-1 space-y-3.5 overflow-y-auto pr-1">
+                {/* Token 预估概览 */}
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div className="text-[10.5px] text-[var(--text-secondary)]">内置核心提示词</div>
+                    <div className="mt-1 text-[20px] font-semibold tracking-tight tabular-nums">
+                      {coreTokens}
+                      <span className="ml-1 text-[10.5px] font-medium text-[var(--text-secondary)]">tok</span>
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div className="text-[10.5px] text-[var(--text-secondary)]">自定义补充</div>
+                    <div className="mt-1 text-[20px] font-semibold tracking-tight tabular-nums">
+                      {customTokens}
+                      <span className="ml-1 text-[10.5px] font-medium text-[var(--text-secondary)]">tok</span>
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-[var(--accent)]/25 bg-[var(--accent-soft)] p-3.5">
+                    <div className="text-[10.5px] text-[var(--accent)]">预计每轮注入</div>
+                    <div className="mt-1 text-[20px] font-semibold tracking-tight tabular-nums text-[var(--accent)]">
+                      {coreTokens + customTokens}
+                      <span className="ml-1 text-[10.5px] font-medium opacity-75">tok</span>
+                    </div>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">本地工作区根目录（Local-First）</label>
+                {/* 自定义系统提示词编辑 */}
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+                  <div className="mb-2 flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                        <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)]" /> 自定义系统提示词
+                      </div>
+                      <p className="mb-0 mt-0.5 text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
+                        每轮对话会追加注入在内置核心提示词之后，适合写角色设定、回答风格、输出规范或长期约束。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSystemDraft('')}
+                      className="flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                    >
+                      <RotateCcw className="h-3 w-3" /> 清空
+                    </button>
+                  </div>
+                  <textarea
+                    value={systemDraft}
+                    onChange={(e) => setSystemDraft(e.target.value)}
+                    placeholder={'例如：\n- 回答保持简洁，先给结论再给依据\n- 涉及报表时默认输出 Markdown 表格\n- 写作保持克制、高级、专业语气'}
+                    className="apple-input h-[172px] w-full resize-none px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed"
+                  />
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[10px] text-[var(--text-secondary)] tabular-nums">
+                    <span>{Array.from(systemDraft).length} 字符 · 预估 {customTokens} tok</span>
+                    <span>注入预估不含工具定义与长期记忆</span>
+                  </div>
+                </div>
+
+                {/* 内置核心提示词查看 */}
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+                  <button
+                    type="button"
+                    onClick={() => setPromptExpanded((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 text-left"
+                  >
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                      <Lock className="h-3.5 w-3.5 text-[var(--text-secondary)]" /> 内置核心系统提示词
+                      <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)]">
+                        只读 · 约 {coreTokens} tok
+                      </span>
+                    </div>
+                    <span className="flex items-center gap-1 text-[10.5px] text-[var(--text-secondary)]">
+                      {promptExpanded ? '收起' : '查看'}
+                      {promptExpanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                    </span>
+                  </button>
+                  {promptExpanded && (
+                    <pre className="mb-0 mt-2.5 max-h-[190px] overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
+                      {promptLoading ? '正在加载内置提示词...' : corePrompt || '暂无内置提示词'}
+                    </pre>
+                  )}
+                  <div className="mt-2 text-[10px] leading-relaxed text-[var(--text-secondary)] opacity-80">
+                    提示词只保留身份与工具使用原则；当前时间、目录与权限等运行上下文会在执行时按需补充，不再写死在提示词中。
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-3">
+                <button
+                  onClick={() => void saveSystemPrompt()}
+                  disabled={saving}
+                  className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+                >
+                  {saving ? '保存中...' : '保存系统提示词'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'general' && (
+            <div className="flex flex-1 flex-col justify-between overflow-hidden p-5">
+              <div className="flex-1 space-y-3.5 overflow-y-auto pr-1">
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+                  <div className="text-[12.5px] font-semibold">外观主题</div>
+                  <p className="mb-2 mt-0.5 text-[10.5px] text-[var(--text-secondary)]">选择界面明暗风格，工作台全局同步</p>
+                  <div className="inline-flex rounded-xl bg-[var(--bg-subtle)] p-0.5">
+                    {[
+                      { v: 'dark', label: '深色专注' },
+                      { v: 'light', label: '浅色简洁' },
+                      { v: 'system', label: '跟随系统' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.v}
+                        type="button"
+                        onClick={() => setThemeVal(opt.v)}
+                        className={`rounded-lg px-3 py-1.5 text-[11.5px] transition ${
+                          themeVal === opt.v
+                            ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+                  <div className="text-[12.5px] font-semibold">本地工作区根目录</div>
+                  <p className="mb-2 mt-0.5 text-[10.5px] text-[var(--text-secondary)]">Local-First：所有资料、记忆与产出都保存在本地磁盘</p>
                   <div className="flex items-center gap-2">
-                    <input value={settings?.workspace_dir || ''} readOnly className="apple-input flex-1 px-3 py-2 text-[12px] text-[var(--text-secondary)]" />
+                    <input
+                      value={settings?.workspace_dir || ''}
+                      readOnly
+                      className="apple-input min-w-0 flex-1 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]"
+                    />
                     <button
                       onClick={() => void getWailsBridge()?.OpenWorkspace?.()}
-                      className="apple-btn-secondary flex items-center gap-1.5 px-3 py-2 text-[12px]"
+                      className="apple-btn-secondary flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 text-[11.5px]"
                     >
                       <FolderOpen className="h-3.5 w-3.5" /> 打开
                     </button>
                   </div>
                 </div>
 
-                <div className="apple-card flex items-center justify-between p-4">
+                <div className="flex items-center justify-between gap-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
                   <div>
-                    <div className="text-[13.5px] font-semibold">工作区读取与产出目录</div>
-                    <div className="mt-0.5 text-[12px] text-[var(--text-secondary)]">自由挂载本地参考文件夹与默认产出目录</div>
+                    <div className="text-[12.5px] font-semibold">产出文件夹目录</div>
+                    <div className="mt-0.5 text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
+                      Agent 生成的报表与交付文件会保存到指定文件夹
+                    </div>
                   </div>
                   <button
                     onClick={() => {
                       setSettingsOpen(false)
                       setWorkspaceModalOpen(true)
                     }}
-                    className="apple-btn-secondary px-3 py-1.5 text-[12px]"
+                    className="apple-btn-secondary shrink-0 px-2.5 py-1.5 text-[11.5px]"
                   >
-                    管理工作区
+                    配置产出目录
                   </button>
                 </div>
               </div>
 
-              <div className="flex justify-end">
-                <button onClick={() => void saveGeneralAndHarness()} disabled={saving} className="apple-btn-primary px-4 py-2 text-[13px]">
+              <div className="flex justify-end pt-3">
+                <button
+                  onClick={() => void saveGeneralAndHarness()}
+                  disabled={saving}
+                  className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+                >
                   {saving ? '保存中...' : '保存设置'}
                 </button>
               </div>
@@ -737,32 +925,45 @@ export function SettingsModal() {
           )}
 
           {tab === 'harness' && (
-            <div className="flex flex-1 flex-col justify-between p-6">
-              <div className="space-y-4">
-                <div className="apple-card flex items-start justify-between gap-4 p-4">
+            <div className="flex flex-1 flex-col justify-between overflow-hidden p-5">
+              <div className="flex-1 space-y-3.5 overflow-y-auto pr-1">
+                <div className="flex items-start justify-between gap-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
                   <div>
-                    <div className="text-[14px] font-semibold">允许 AI 自主拓展模块与技能</div>
-                    <div className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                      开启后，AI 助手在对话中可直接调用 <code className="rounded bg-[var(--bg-subtle)] px-1">propose_harness_plugin</code> 与{' '}
-                      <code className="rounded bg-[var(--bg-subtle)] px-1">create_or_update_skill</code> 为自己生成新的侧边栏入口、数据表和自动化技能，并在你审批后热加载生效。
+                    <div className="text-[12.5px] font-semibold">允许 AI 自主拓展模块与技能</div>
+                    <div className="mt-1 text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
+                      开启后，AI 助手在对话中可直接调用{' '}
+                      <code className="rounded bg-[var(--bg-subtle)] px-1">propose_harness_plugin</code> 与{' '}
+                      <code className="rounded bg-[var(--bg-subtle)] px-1">create_or_update_skill</code>{' '}
+                      为自己生成新的侧边栏入口、数据表和自动化技能，并在你审批后热加载生效。
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={autoPropose}
-                    onChange={(e) => setAutoPropose(e.target.checked)}
-                    className="mt-1 h-4 w-4"
-                  />
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoPropose}
+                    onClick={() => setAutoPropose((v) => !v)}
+                    className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                      autoPropose ? 'bg-[var(--accent)]' : 'bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${
+                        autoPropose ? 'left-[22px]' : 'left-0.5'
+                      }`}
+                    />
+                  </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="apple-card p-4">
-                    <div className="text-[12px] text-[var(--text-secondary)]">已激活扩展模块</div>
-                    <div className="mt-1 text-[24px] font-semibold tabular-nums">{activePluginsCount}</div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div className="text-[10.5px] text-[var(--text-secondary)]">已激活扩展模块</div>
+                    <div className="mt-1 text-[22px] font-semibold tracking-tight tabular-nums">{activePluginsCount}</div>
                   </div>
-                  <div className="apple-card p-4">
-                    <div className="text-[12px] text-[var(--text-secondary)]">待审批草案</div>
-                    <div className="mt-1 text-[24px] font-semibold tabular-nums text-amber-500">{stagingPluginsCount}</div>
+                  <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div className="text-[10.5px] text-[var(--text-secondary)]">待审批草案</div>
+                    <div className="mt-1 text-[22px] font-semibold tracking-tight tabular-nums text-amber-500">
+                      {stagingPluginsCount}
+                    </div>
                   </div>
                 </div>
 
@@ -771,14 +972,18 @@ export function SettingsModal() {
                     setSettingsOpen(false)
                     setActiveNav('harness-studio')
                   }}
-                  className="apple-btn-secondary px-3.5 py-2 text-[12.5px]"
+                  className="apple-btn-secondary px-3 py-1.5 text-[11.5px]"
                 >
                   前往模块扩展中心审批或管理 →
                 </button>
               </div>
 
-              <div className="flex justify-end">
-                <button onClick={() => void saveGeneralAndHarness()} disabled={saving} className="apple-btn-primary px-4 py-2 text-[13px]">
+              <div className="flex justify-end pt-3">
+                <button
+                  onClick={() => void saveGeneralAndHarness()}
+                  disabled={saving}
+                  className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+                >
                   {saving ? '保存中...' : '保存设置'}
                 </button>
               </div>

@@ -396,19 +396,23 @@ func (s *Store) AppendChatTelemetry(ctx context.Context, t *ChatTelemetry) error
 	if t.Trace == nil {
 		trRaw = []byte("[]")
 	}
+	srRaw, _ := json.Marshal(t.Sources)
+	if t.Sources == nil {
+		srRaw = []byte("[]")
+	}
 	return s.Pool.QueryRow(ctx, `
 		INSERT INTO chat_telemetry (
 			session_id, round_index, model_name, status,
 			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_window,
 			ttft_ms, duration_ms, tok_per_sec, tool_steps, usage_source,
-			breakdown, trace, error_message
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+			breakdown, trace, sources, error_message
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		RETURNING id, created_at
 	`,
 		t.SessionID, t.RoundIndex, t.ModelName, t.Status,
 		t.PromptTokens, t.CompletionTokens, t.CachedTokens, t.TotalTokens, t.ContextWindow,
 		t.TTFTMs, t.DurationMs, t.TokPerSec, t.ToolSteps, t.UsageSource,
-		bdRaw, trRaw, t.ErrorMessage,
+		bdRaw, trRaw, srRaw, t.ErrorMessage,
 	).Scan(&t.ID, &t.CreatedAt)
 }
 
@@ -417,7 +421,7 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 		SELECT id, session_id, round_index, model_name, status,
 			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_window,
 			ttft_ms, duration_ms, tok_per_sec, tool_steps, usage_source,
-			breakdown, trace, error_message, created_at
+			breakdown, trace, sources, error_message, created_at
 		FROM chat_telemetry WHERE session_id = $1 ORDER BY round_index ASC, id ASC
 	`, sessionID)
 	if err != nil {
@@ -433,17 +437,18 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 
 	for rows.Next() {
 		var t ChatTelemetry
-		var bdRaw, trRaw []byte
+		var bdRaw, trRaw, srRaw []byte
 		if err := rows.Scan(
 			&t.ID, &t.SessionID, &t.RoundIndex, &t.ModelName, &t.Status,
 			&t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.TotalTokens, &t.ContextWindow,
 			&t.TTFTMs, &t.DurationMs, &t.TokPerSec, &t.ToolSteps, &t.UsageSource,
-			&bdRaw, &trRaw, &t.ErrorMessage, &t.CreatedAt,
+			&bdRaw, &trRaw, &srRaw, &t.ErrorMessage, &t.CreatedAt,
 		); err != nil {
 			return nil, sum, err
 		}
 		_ = json.Unmarshal(bdRaw, &t.Breakdown)
 		_ = json.Unmarshal(trRaw, &t.Trace)
+		_ = json.Unmarshal(srRaw, &t.Sources)
 		items = append(items, t)
 
 		sum.Rounds++
@@ -493,6 +498,46 @@ func (s *Store) ListChatMessages(ctx context.Context, sessionID uuid.UUID) ([]Ch
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// ListChatMessagesAfter 只返回 ID 大于 afterID 的消息，配合会话摘要实现“摘要 + 增量消息”的上下文重建。
+func (s *Store) ListChatMessagesAfter(ctx context.Context, sessionID uuid.UUID, afterID int64) ([]ChatMessage, error) {
+	rows, err := s.Pool.Query(ctx, `
+		SELECT id, session_id, role, content, tool_calls, created_at
+		FROM chat_messages WHERE session_id = $1 AND id > $2 ORDER BY id ASC
+	`, sessionID, afterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ChatMessage, 0)
+	for rows.Next() {
+		var m ChatMessage
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.ToolCalls, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// GetChatContext 读取会话的滚动上下文摘要，以及摘要已经覆盖到的最后一条消息 ID。
+func (s *Store) GetChatContext(ctx context.Context, sessionID uuid.UUID) (summary string, uptoID int64, err error) {
+	err = s.Pool.QueryRow(ctx, `
+		SELECT context_summary, summary_upto_id FROM chat_sessions WHERE id = $1
+	`, sessionID).Scan(&summary, &uptoID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", 0, nil
+	}
+	return summary, uptoID, err
+}
+
+// SaveChatContext 持久化会话的滚动摘要与覆盖边界，使上下文压缩结果在后续轮次继续生效。
+func (s *Store) SaveChatContext(ctx context.Context, sessionID uuid.UUID, summary string, uptoID int64) error {
+	_, err := s.Pool.Exec(ctx, `
+		UPDATE chat_sessions SET context_summary = $2, summary_upto_id = $3, updated_at = now() WHERE id = $1
+	`, sessionID, summary, uptoID)
+	return err
 }
 
 func (s *Store) AppendChatMessage(ctx context.Context, sessionID uuid.UUID, role, content string, toolCalls json.RawMessage) (*ChatMessage, error) {

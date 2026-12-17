@@ -21,6 +21,27 @@ type WorkspaceFS struct {
 	outputRoot string
 	// writeReadRoots allows writes inside user-mounted read roots ("完全权限" mode only).
 	writeReadRoots bool
+	// onOutputFile 在 Agent 通过 write_file/edit_file 成功写入产出目录时回调，用于登记产物卡片。
+	onOutputFile func(absPath string)
+}
+
+// SetOutputFileHook 设置产出目录写入回调。只有写入 outputRoot 内部的文件才会触发。
+func (w *WorkspaceFS) SetOutputFileHook(fn func(absPath string)) {
+	w.onOutputFile = fn
+}
+
+// notifyOutputFile 判断文件是否落在产出目录内，是则通知外部登记为产物。
+func (w *WorkspaceFS) notifyOutputFile(absPath string) {
+	if w.onOutputFile == nil {
+		return
+	}
+	out := w.outputRoot
+	if strings.TrimSpace(out) == "" {
+		out = filepath.Join(w.root, "outputs")
+	}
+	if isWithin(out, absPath) {
+		w.onOutputFile(absPath)
+	}
 }
 
 // AllowReadRootWrites enables writes into mounted read directories (full permission).
@@ -277,7 +298,11 @@ func (w *WorkspaceFS) Write(_ context.Context, req *filesystem.WriteRequest) err
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(p, []byte(req.Content), 0o644)
+	if err := os.WriteFile(p, []byte(req.Content), 0o644); err != nil {
+		return err
+	}
+	w.notifyOutputFile(p)
+	return nil
 }
 
 func (w *WorkspaceFS) Edit(_ context.Context, req *filesystem.EditRequest) error {
@@ -299,5 +324,9 @@ func (w *WorkspaceFS) Edit(_ context.Context, req *filesystem.EditRequest) error
 	} else {
 		updated = strings.Replace(content, req.OldString, req.NewString, 1)
 	}
-	return os.WriteFile(p, []byte(updated), 0o644)
+	if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
+		return err
+	}
+	w.notifyOutputFile(p)
+	return nil
 }

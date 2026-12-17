@@ -52,6 +52,16 @@ func (s *Store) Migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_id ON document_chunks(doc_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_document_chunks_tsv ON document_chunks USING GIN(tsv);`,
+		// --- 语义检索升级（不依赖向量模型）：中文二元分词检索列 + 章节标题 + 索引版本 ---
+		`ALTER TABLE documents ADD COLUMN IF NOT EXISTS index_version INT NOT NULL DEFAULT 0;`,
+		`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS heading TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS search_tokens TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS search_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', search_tokens)) STORED;`,
+		`CREATE INDEX IF NOT EXISTS idx_document_chunks_search_tsv ON document_chunks USING GIN(search_tsv);`,
+		// pg_trgm 索引用于加速模糊/子串匹配；扩展不可用时自动跳过，不影响系统运行。
+		`DO $$ BEGIN CREATE INDEX IF NOT EXISTS idx_documents_title_trgm ON documents USING GIN (title gin_trgm_ops); EXCEPTION WHEN OTHERS THEN NULL; END $$;`,
+		`DO $$ BEGIN CREATE INDEX IF NOT EXISTS idx_documents_relpath_trgm ON documents USING GIN (rel_path gin_trgm_ops); EXCEPTION WHEN OTHERS THEN NULL; END $$;`,
+		`DO $$ BEGIN CREATE INDEX IF NOT EXISTS idx_document_chunks_content_trgm ON document_chunks USING GIN (content gin_trgm_ops); EXCEPTION WHEN OTHERS THEN NULL; END $$;`,
 
 		`CREATE TABLE IF NOT EXISTS memory_links (
 			source_doc_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -61,6 +71,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_memory_links_target_id ON memory_links(target_doc_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_memory_links_target_title ON memory_links(target_title);`,
+
+		// --- 长期记忆（结构化、自动沉淀，与 Obsidian 笔记互补）---
+		`CREATE TABLE IF NOT EXISTS memories (
+			id UUID PRIMARY KEY,
+			kind TEXT NOT NULL DEFAULT 'fact',
+			title TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL,
+			tags TEXT[] NOT NULL DEFAULT '{}',
+			source TEXT NOT NULL DEFAULT 'chat',
+			session_id UUID,
+			importance INT NOT NULL DEFAULT 3,
+			status TEXT NOT NULL DEFAULT 'active',
+			search_tokens TEXT NOT NULL DEFAULT '',
+			search_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', search_tokens)) STORED,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			last_used_at TIMESTAMPTZ
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_search_tsv ON memories USING GIN(search_tsv);`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_tags ON memories USING GIN(tags);`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);`,
 
 		`CREATE TABLE IF NOT EXISTS calendar_events (
 			id UUID PRIMARY KEY,
@@ -164,6 +195,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT '默认分组';`,
 		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'default';`,
 		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT false;`,
+		// 上下文自动压缩：保存滚动摘要及摘要已覆盖到的最后一条消息 ID，下一轮只加载其后的新消息。
+		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS context_summary TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS summary_upto_id BIGINT NOT NULL DEFAULT 0;`,
+		// 溯源卡片：记录每轮回答实际引用的知识库来源文档。
+		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]'::jsonb;`,
 
 		`CREATE TABLE IF NOT EXISTS workspaces (
 			id TEXT PRIMARY KEY,

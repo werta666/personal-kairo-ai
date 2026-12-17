@@ -8,6 +8,15 @@ export interface AppSettings {
   harness_auto_propose: boolean
   theme: string
   workspace_dir: string
+  system_prompt: string
+}
+
+export interface SystemPromptPreview {
+  core_prompt: string
+  custom_prompt: string
+  core_tokens: number
+  custom_tokens: number
+  total_tokens: number
 }
 
 export interface ReasoningLevel {
@@ -80,6 +89,20 @@ export interface SearchHit {
   tags: string[]
   snippet: string
   score: number
+}
+
+export interface MemoryItem {
+  id: string
+  kind: 'profile' | 'preference' | 'fact' | 'event' | string
+  title: string
+  content: string
+  tags: string[]
+  source: 'chat' | 'manual' | string
+  importance: number
+  status: string
+  created_at: string
+  updated_at: string
+  last_used_at?: string
 }
 
 export interface Backlink {
@@ -255,6 +278,14 @@ export interface ContextBreakdown {
   tool_outputs: number
 }
 
+export interface SourceRef {
+  doc_id: string
+  title: string
+  kind: string
+  rel_path?: string
+  heading?: string
+}
+
 export interface ChatTelemetry {
   id: number
   session_id: string
@@ -273,6 +304,7 @@ export interface ChatTelemetry {
   usage_source: string
   breakdown: ContextBreakdown
   trace: TraceStep[]
+  sources?: SourceRef[]
   error_message?: string
   created_at: string
 }
@@ -319,6 +351,13 @@ export interface WailsDesktopBridge {
   GetAPIBaseURL?: () => Promise<string>
   GetStartError?: () => Promise<string>
   OpenWorkspace?: () => Promise<void>
+  PickFiles?: () => Promise<string[] | null>
+  ImportLocalFiles?: (
+    paths: string[],
+    folder: string,
+  ) => Promise<{ id: string; title: string; rel_path: string; kind: string }[]>
+  ReadImageDataURL?: (path: string) => Promise<string>
+  RevealOutputFolder?: (outputID: string) => Promise<void>
   PickDirectory?: (title: string) => Promise<string>
   WindowMinimise?: () => Promise<void>
   WindowToggleMaximise?: () => Promise<void>
@@ -365,6 +404,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSettings: () => req<AppSettings>('/settings'),
   saveSettings: (s: AppSettings) => req<AppSettings>('/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  getSystemPrompt: () => req<SystemPromptPreview>('/system-prompt'),
 
   listProviders: () => req<LLMProvider[]>('/providers'),
   saveProvider: (p: Partial<LLMProvider>) =>
@@ -397,6 +437,11 @@ export const api = {
     }),
   deleteVaultFile: (path: string) =>
     req<{ ok: boolean }>(`/vault/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+  listMemories: (kind = '', q = '') =>
+    req<MemoryItem[]>(`/memories?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`),
+  createMemory: (payload: { kind?: string; title?: string; content: string; tags?: string[]; importance?: number }) =>
+    req<MemoryItem>('/memories', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteMemory: (id: string) => req<{ ok: boolean }>(`/memories/${id}`, { method: 'DELETE' }),
   uploadFile: async (file: File, opts?: { folder?: string; skill_id?: string; slot_key?: string }) => {
     const fd = new FormData()
     fd.append('file', file)

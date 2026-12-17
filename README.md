@@ -21,7 +21,15 @@
 ### 1. 资料归档 + 类 Obsidian 记忆库
 - **纯本地存储**：所有笔记与资料保存在 `workspace/`（可用 Obsidian 直接打开 `workspace/memory/`）。
 - **双链与图谱**：支持 YAML Frontmatter、`#标签`、`[[WikiLink]]` 自动补全、反向链接（Backlinks）与交互式关系图谱。
-- **纯 Go 文档解析**：原生解析 `.md` / `.txt` / `.csv` / `.json` / `.docx` / `.xlsx` / `.pptx`，结合 PostgreSQL 全文 + 中文子串混合检索。
+- **纯 Go 文档解析**：原生解析 `.md` / `.txt` / `.csv` / `.json` / `.docx` / `.xlsx` / `.pptx`。
+- **无向量语义检索（PostgreSQL 原生）**：不依赖 embedding 模型，采用中文二元分词（bigram）+ PostgreSQL `tsvector` GIN 索引召回，再在 Go 侧按“查询词覆盖度 + 标题覆盖度 + 短语精确命中”二次重排；同时提供 `pg_trgm` 模糊索引兜底。
+- **结构感知分块与 RAG**：按 Markdown 标题、段落、表格、代码块语义分块并记录章节路径，大表格自动重复表头；`search_vault` 直接返回带章节标题的完整分块正文，不再只给 260 字摘要。
+
+### 1.1 三层长期记忆系统
+- **Obsidian 记忆笔记**：`workspace/memory/` 下的手工知识库（支持双链/标签/反向链接）。
+- **结构化长期记忆**：每轮对话结束后自动调用模型抽取用户画像、偏好、事实与约定，按词项 Jaccard 相似度去重合并，写入 `memories` 表；下一轮开始前自动召回“核心画像/偏好 + 与当前问题相关记忆”并注入系统提示词。
+- **可视化记忆管理**：资料库页面新增「长期记忆」标签页，可按类型筛选、关键词回忆、手动新增与删除。
+- **对话上下文自动压缩**：接入 Eino 官方 `adk/middlewares/summarization` 中间件，上下文接近模型窗口 72% 时自动压缩较早历史为结构化摘要并持久化到会话，下一轮只加载“摘要 + 摘要之后的新消息”，支持长对话不丢关键约束。
 
 ### 2. 工作日历 & 定时调度
 - 基于 `robfig/cron/v3`，支持一次性人工提醒（支持完成 / 延后 15 分钟）与周期性 `Skill Cron` 任务。
@@ -53,7 +61,8 @@ kairo/
 │   ├── kairoapp/               # 公开启动门面
 │   └── internal/
 │       ├── store/              # 静默托管 Embedded PostgreSQL 16 + pgx/v5 + 自动迁移
-│       ├── vault/              # fsnotify 监听 + 纯 Go 文档解析 + 双链图谱
+│       ├── vault/              # fsnotify 监听 + 纯 Go 文档解析 + 结构化分块 + 双链图谱
+│       ├── textsearch/         # 中文二元分词、查询词构造、覆盖率重排工具（无 embedding）
 │       ├── calendar/           # robfig/cron/v3 调度器
 │       ├── eino/               # Eino v0.9.24 ADK Agent + Skill/FS 中间件 + Workflow + Telemetry
 │       ├── collector/          # Skill 槽位匹配与满额自动触发器
@@ -85,3 +94,14 @@ pnpm --dir frontend dev
 # 3. 构建单文件桌面端 (输出至 build/bin/kairo.exe)
 wails build
 ```
+
+---
+
+## 检索 / 记忆 / 上下文压缩实现说明与已知限制
+
+- **升级旧资料库**：`documents.index_version` 用于索引版本控制；升级后首次启动会自动为旧文档重建“结构化分块 + 检索词”索引，无需手动清理数据库。
+- **无向量检索的取舍**：中文二元分词 + 覆盖度重排对关键词类、短句类问题精准且完全本地可复现；对高度同义改写（例如只换概念词、不含任何相同二字词）的召回仍弱于向量模型，可后续在 `textsearch` 基础上追加可选向量层，不影响现有链路。
+- **长期记忆沉淀**：每轮正常对话结束后会异步触发一次轻量模型抽取（寒暄/极短对话自动跳过）；抽取与合并失败只静默忽略，不影响主对话。
+- **上下文压缩**：触发阈值取模型上下文窗口的 72%，并保证高于“系统提示 + 工具定义”的固定开销，避免摘要后反复触发。
+- **测试环境注意**：Windows 下内嵌 PostgreSQL 不允许以管理员权限启动；若 `go test ./backend/internal/app/...` 报 PostgreSQL readiness 超时，请用普通权限终端运行。纯算法单元测试（`textsearch` / `vault` / `eino`）无需数据库即可执行。
+

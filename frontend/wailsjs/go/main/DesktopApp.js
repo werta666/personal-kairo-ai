@@ -10,6 +10,10 @@ export function GetStartError() {
   return window['go']['main']['DesktopApp']['GetStartError']();
 }
 
+export function ImportLocalFiles(arg1, arg2) {
+  return window['go']['main']['DesktopApp']['ImportLocalFiles'](arg1, arg2);
+}
+
 export function Notify(arg1, arg2) {
   return window['go']['main']['DesktopApp']['Notify'](arg1, arg2);
 }
@@ -24,6 +28,14 @@ export function PickDirectory(arg1) {
 
 export function PickFiles() {
   return window['go']['main']['DesktopApp']['PickFiles']();
+}
+
+export function ReadImageDataURL(arg1) {
+  return window['go']['main']['DesktopApp']['ReadImageDataURL'](arg1);
+}
+
+export function RevealOutputFolder(arg1) {
+  return window['go']['main']['DesktopApp']['RevealOutputFolder'](arg1);
 }
 
 export function WindowClose() {

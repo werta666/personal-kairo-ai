@@ -599,7 +599,7 @@ export function SkillsView() {
                           {!done && (
                             <div className="text-[11px] text-[var(--text-secondary)]">
                               {slot.source === 'memory'
-                                ? `自动匹配记忆库 #${slot.match.tag || '笔记'}`
+                                ? `自动匹配知识库 #${slot.match.tag || '笔记'}`
                                 : `匹配规则：${(slot.match.ext || []).join('/')} ${(slot.match.name_contains || []).join(' ')}`}
                             </div>
                           )}

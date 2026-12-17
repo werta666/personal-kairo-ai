@@ -57,6 +57,8 @@ func (s *Store) GetSettings(ctx context.Context, defaults config.Config) (AppSet
 		if saved.Theme != "" {
 			out.Theme = saved.Theme
 		}
+		// 系统提示词允许被清空，所以无条件回填。
+		out.SystemPrompt = saved.SystemPrompt
 	}
 	return out, nil
 }

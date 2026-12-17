@@ -77,6 +77,26 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, 200, in)
 		})
 
+		// 系统提示词预览：返回内置核心提示词、自定义提示词及 token 预估，供设置页查看/编辑。
+		r.Get("/system-prompt", func(w http.ResponseWriter, r *http.Request) {
+			st, err := d.Store.GetSettings(r.Context(), d.Config)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			core := eino.RenderBaseInstruction("standard")
+			custom := st.SystemPrompt
+			coreTokens := eino.EstimateTokens(core)
+			customTokens := eino.EstimateTokens(custom)
+			writeJSON(w, 200, map[string]any{
+				"core_prompt":   core,
+				"custom_prompt": custom,
+				"core_tokens":   coreTokens,
+				"custom_tokens": customTokens,
+				"total_tokens":  coreTokens + customTokens,
+			})
+		})
+
 		// Multi-Provider LLM & Model Capabilities
 		r.Get("/providers", func(w http.ResponseWriter, r *http.Request) {
 			list, err := d.Store.ListProviders(r.Context())
@@ -246,6 +266,72 @@ func NewRouter(d Deps) http.Handler {
 			rel := r.URL.Query().Get("path")
 			if err := d.Vault.DeleteVaultFile(r.Context(), rel); err != nil {
 				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+
+		// 结构化长期记忆（自动从对话沉淀 + 手动新增/删除管理）
+		r.Get("/memories", func(w http.ResponseWriter, r *http.Request) {
+			kind := r.URL.Query().Get("kind")
+			q := strings.TrimSpace(r.URL.Query().Get("q"))
+			var (
+				items []store.MemoryItem
+				err   error
+			)
+			if q != "" {
+				items, err = d.Store.SearchMemories(r.Context(), q, 50)
+			} else {
+				items, err = d.Store.ListMemories(r.Context(), kind, 200)
+			}
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			if items == nil {
+				items = []store.MemoryItem{}
+			}
+			writeJSON(w, 200, items)
+		})
+		r.Post("/memories", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Kind       string   `json:"kind"`
+				Title      string   `json:"title"`
+				Content    string   `json:"content"`
+				Tags       []string `json:"tags"`
+				Importance int      `json:"importance"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if strings.TrimSpace(in.Content) == "" {
+				writeErr(w, 400, fmt.Errorf("记忆内容不能为空"))
+				return
+			}
+			item := &store.MemoryItem{
+				Kind:       in.Kind,
+				Title:      in.Title,
+				Content:    in.Content,
+				Tags:       in.Tags,
+				Source:     "manual",
+				Importance: in.Importance,
+				Status:     "active",
+			}
+			if err := d.Store.CreateMemoryItem(r.Context(), item); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, item)
+		})
+		r.Delete("/memories/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := d.Store.DeleteMemory(r.Context(), id); err != nil {
+				writeErr(w, 500, err)
 				return
 			}
 			writeJSON(w, 200, map[string]any{"ok": true})
@@ -484,6 +570,13 @@ func NewRouter(d Deps) http.Handler {
 			dir := filepath.Dir(abs)
 			mdBytes, _ := os.ReadFile(filepath.Join(dir, "report.md"))
 			htmlBytes, _ := os.ReadFile(filepath.Join(dir, "report.html"))
+			// Agent 直接产出的 txt/md/docx/xlsx 等文件没有配套 report.md，
+			// 这里统一用 vault.ToMarkdown 转出可读 Markdown，供对话内弹窗预览与产出区展示。
+			if len(mdBytes) == 0 {
+				if conv, convErr := vault.ToMarkdown(abs); convErr == nil {
+					mdBytes = []byte(conv)
+				}
+			}
 
 			var sources []store.Document
 			for _, docID := range rec.SourceDocIDs {

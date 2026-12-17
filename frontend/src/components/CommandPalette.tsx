@@ -85,7 +85,7 @@ export function CommandPalette() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 pt-24 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 pt-24 "
       onClick={() => setSpotlightOpen(false)}
     >
       <div

@@ -3,18 +3,26 @@ package store
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"kairo/backend/internal/textsearch"
 )
+
+// CurrentIndexVersion 是当前资料库分块/检索词结构的版本号。
+// 代码逻辑升级后递增该值，Vault 启动扫描会发现旧版本文档并自动重建索引。
+// v3：只有知识库（memory/，含笔记与导入文件）生成 RAG 分块，解析记录（library/）不再索引。
+const CurrentIndexVersion = 3
 
 func (s *Store) GetDocumentByPath(ctx context.Context, relPath string) (*Document, error) {
 	var d Document
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, created_at
+		SELECT id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, created_at, index_version
 		FROM documents WHERE rel_path = $1
-	`, relPath).Scan(&d.ID, &d.Kind, &d.RelPath, &d.Title, &d.MimeType, &d.SizeBytes, &d.SHA256, &d.Tags, &d.Frontmatter, &d.Excerpt, &d.MTime, &d.CreatedAt)
+	`, relPath).Scan(&d.ID, &d.Kind, &d.RelPath, &d.Title, &d.MimeType, &d.SizeBytes, &d.SHA256, &d.Tags, &d.Frontmatter, &d.Excerpt, &d.MTime, &d.CreatedAt, &d.IndexVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -27,9 +35,9 @@ func (s *Store) GetDocumentByPath(ctx context.Context, relPath string) (*Documen
 func (s *Store) GetDocumentByID(ctx context.Context, id uuid.UUID) (*Document, error) {
 	var d Document
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, created_at
+		SELECT id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, created_at, index_version
 		FROM documents WHERE id = $1
-	`, id).Scan(&d.ID, &d.Kind, &d.RelPath, &d.Title, &d.MimeType, &d.SizeBytes, &d.SHA256, &d.Tags, &d.Frontmatter, &d.Excerpt, &d.MTime, &d.CreatedAt)
+	`, id).Scan(&d.ID, &d.Kind, &d.RelPath, &d.Title, &d.MimeType, &d.SizeBytes, &d.SHA256, &d.Tags, &d.Frontmatter, &d.Excerpt, &d.MTime, &d.CreatedAt, &d.IndexVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -41,7 +49,7 @@ func (s *Store) GetDocumentByID(ctx context.Context, id uuid.UUID) (*Document, e
 
 func (s *Store) ListDocuments(ctx context.Context, kind, tag string) ([]Document, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, created_at
+		SELECT id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, created_at, index_version
 		FROM documents
 		WHERE ($1 = '' OR kind = $1)
 		  AND ($2 = '' OR $2 = ANY(tags))
@@ -54,7 +62,7 @@ func (s *Store) ListDocuments(ctx context.Context, kind, tag string) ([]Document
 	out := make([]Document, 0)
 	for rows.Next() {
 		var d Document
-		if err := rows.Scan(&d.ID, &d.Kind, &d.RelPath, &d.Title, &d.MimeType, &d.SizeBytes, &d.SHA256, &d.Tags, &d.Frontmatter, &d.Excerpt, &d.MTime, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.Kind, &d.RelPath, &d.Title, &d.MimeType, &d.SizeBytes, &d.SHA256, &d.Tags, &d.Frontmatter, &d.Excerpt, &d.MTime, &d.CreatedAt, &d.IndexVersion); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -62,7 +70,7 @@ func (s *Store) ListDocuments(ctx context.Context, kind, tag string) ([]Document
 	return out, rows.Err()
 }
 
-func (s *Store) UpsertDocument(ctx context.Context, d *Document, chunks []string, wikiLinks []string) error {
+func (s *Store) UpsertDocument(ctx context.Context, d *Document, chunks []ChunkRecord, wikiLinks []string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -78,10 +86,11 @@ func (s *Store) UpsertDocument(ctx context.Context, d *Document, chunks []string
 	if d.Tags == nil {
 		d.Tags = []string{}
 	}
+	d.IndexVersion = CurrentIndexVersion
 
 	err = tx.QueryRow(ctx, `
-		INSERT INTO documents (id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO documents (id, kind, rel_path, title, mime_type, size_bytes, sha256, tags, frontmatter, excerpt, mtime, index_version)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (rel_path) DO UPDATE SET
 			kind = EXCLUDED.kind,
 			title = EXCLUDED.title,
@@ -91,9 +100,10 @@ func (s *Store) UpsertDocument(ctx context.Context, d *Document, chunks []string
 			tags = EXCLUDED.tags,
 			frontmatter = EXCLUDED.frontmatter,
 			excerpt = EXCLUDED.excerpt,
-			mtime = EXCLUDED.mtime
+			mtime = EXCLUDED.mtime,
+			index_version = EXCLUDED.index_version
 		RETURNING id
-	`, d.ID, d.Kind, d.RelPath, d.Title, d.MimeType, d.SizeBytes, d.SHA256, d.Tags, d.Frontmatter, d.Excerpt, d.MTime).Scan(&d.ID)
+	`, d.ID, d.Kind, d.RelPath, d.Title, d.MimeType, d.SizeBytes, d.SHA256, d.Tags, d.Frontmatter, d.Excerpt, d.MTime, d.IndexVersion).Scan(&d.ID)
 	if err != nil {
 		return err
 	}
@@ -102,10 +112,13 @@ func (s *Store) UpsertDocument(ctx context.Context, d *Document, chunks []string
 		return err
 	}
 	for i, c := range chunks {
-		if strings.TrimSpace(c) == "" {
+		if strings.TrimSpace(c.Content) == "" {
 			continue
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO document_chunks (doc_id, chunk_index, content) VALUES ($1, $2, $3)`, d.ID, i, c); err != nil {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO document_chunks (doc_id, chunk_index, content, heading, search_tokens)
+			VALUES ($1, $2, $3, $4, $5)
+		`, d.ID, i, c.Content, c.Heading, c.Tokens); err != nil {
 			return err
 		}
 	}
@@ -176,6 +189,173 @@ func (s *Store) GetBacklinks(ctx context.Context, title string, docID uuid.UUID)
 	return out, rows.Err()
 }
 
+// escapeLike 转义 LIKE 通配符，保证用户输入按字面匹配。
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// rankedChunkHits 是混合检索的核心：
+// 1) PostgreSQL 先用中文二元词 tsvector 召回（解决中文自然语言查询）+ 子串/短语兜底；
+// 2) 每个文档最多取 3 个候选分块，避免某个标题命中的大文档挤占候选池；
+// 3) 回到 Go 做二次重排：计算查询词覆盖度、标题覆盖度、短语精确命中，形成最终相关性分数。
+// 全程不依赖 embedding / 向量库，只使用 PostgreSQL 与确定性算法，结果可复现、可解释。
+func (s *Store) rankedChunkHits(ctx context.Context, query, kind, tag string, candidateLimit int) ([]ChunkHit, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+	if candidateLimit <= 0 || candidateLimit > 300 {
+		candidateLimit = 160
+	}
+	qTokens := textsearch.QueryTokens(q)
+	tsq := textsearch.TsQuery(qTokens)
+	if tsq == "" {
+		// 纯标点等无法构词时，用一个不可能命中的占位词，实际匹配交给 ILIKE 兜底。
+		tsq = "kairoimpossibletoken"
+	}
+	like := "%" + escapeLike(q) + "%"
+
+	rows, err := s.Pool.Query(ctx, `
+		WITH q AS (SELECT to_tsquery('simple', $1) AS tsq),
+		scored AS (
+			SELECT
+				c.doc_id,
+				c.chunk_index,
+				c.content,
+				c.heading,
+				d.kind,
+				d.rel_path,
+				d.title,
+				d.tags,
+				ts_rank_cd(c.search_tsv, q.tsq, 32) AS rank,
+				CASE WHEN d.title ILIKE $2 ESCAPE '\' THEN 1.0 ELSE 0.0 END AS title_exact,
+				CASE WHEN c.content ILIKE $2 ESCAPE '\' THEN 1.0 ELSE 0.0 END AS phrase_hit,
+				CASE WHEN d.rel_path ILIKE $2 ESCAPE '\' THEN 1.0 ELSE 0.0 END AS path_hit,
+				ROW_NUMBER() OVER (
+					PARTITION BY c.doc_id
+					ORDER BY ts_rank_cd(c.search_tsv, q.tsq, 32) DESC,
+						CASE WHEN c.content ILIKE $2 ESCAPE '\' THEN 1 ELSE 0 END DESC,
+						c.chunk_index ASC
+				) AS rn
+			FROM document_chunks c
+			JOIN documents d ON d.id = c.doc_id
+			CROSS JOIN q
+			WHERE d.kind = 'memory'
+			  AND ($3 = '' OR d.kind = $3)
+			  AND ($4 = '' OR $4 = ANY(d.tags))
+			  AND (
+				c.search_tsv @@ q.tsq
+				OR d.title ILIKE $2 ESCAPE '\'
+				OR c.content ILIKE $2 ESCAPE '\'
+				OR d.rel_path ILIKE $2 ESCAPE '\'
+			  )
+		)
+		SELECT doc_id, chunk_index, content, heading, kind, rel_path, title, tags,
+		       rank, title_exact, phrase_hit, path_hit
+		FROM scored
+		WHERE rn <= 3
+		ORDER BY (rank * 3.0 + title_exact * 4.0 + phrase_hit * 2.0 + path_hit) DESC, chunk_index ASC
+		LIMIT $5
+	`, tsq, like, kind, tag, candidateLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type scoredHit struct {
+		hit  ChunkHit
+		base float64
+	}
+	cands := make([]scoredHit, 0, 64)
+	lowerQuery := strings.ToLower(q)
+	for rows.Next() {
+		var h ChunkHit
+		var heading string
+		var rank, titleExact, phraseHit, pathHit float64
+		if err := rows.Scan(&h.DocID, &h.ChunkIndex, &h.Content, &heading, &h.Kind, &h.RelPath, &h.Title, &h.Tags,
+			&rank, &titleExact, &phraseHit, &pathHit); err != nil {
+			return nil, err
+		}
+		h.Heading = heading
+		base := rank*3.0 + titleExact*4.0 + phraseHit*2.0 + pathHit
+
+		// Go 侧重排：计算查询词在“标题+章节+正文”中的覆盖比例。
+		contentMatch := 0
+		contentSet := textsearch.TokenSet(heading + " " + h.Content)
+		for _, qt := range qTokens {
+			if _, ok := contentSet[qt]; ok {
+				contentMatch++
+			}
+		}
+		contentCov := 0.0
+		if len(qTokens) > 0 {
+			contentCov = float64(contentMatch) / float64(len(qTokens))
+		}
+		titleMatch := 0
+		titleSet := textsearch.TokenSet(h.Title)
+		for _, qt := range qTokens {
+			if _, ok := titleSet[qt]; ok {
+				titleMatch++
+			}
+		}
+		titleCov := 0.0
+		if len(qTokens) > 0 {
+			titleCov = float64(titleMatch) / float64(len(qTokens))
+		}
+		tagBonus := 0.0
+		for _, t := range h.Tags {
+			if strings.Contains(strings.ToLower(t), lowerQuery) || strings.Contains(lowerQuery, strings.ToLower(t)) {
+				tagBonus = 0.8
+				break
+			}
+		}
+		h.Score = base + contentCov*6.0 + titleCov*3.0 + tagBonus
+		cands = append(cands, scoredHit{hit: h, base: h.Score})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].base != cands[j].base {
+			return cands[i].base > cands[j].base
+		}
+		return cands[i].hit.ChunkIndex < cands[j].hit.ChunkIndex
+	})
+	out := make([]ChunkHit, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.hit)
+	}
+	return out, nil
+}
+
+// SearchChunks 返回分块级检索结果（供 Agent RAG 使用），每条结果携带完整分块正文与章节标题。
+// 同一文档最多返回 2 个分块，保证结果多样性。
+func (s *Store) SearchChunks(ctx context.Context, query, kind, tag string, limit int) ([]ChunkHit, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	ranked, err := s.rankedChunkHits(ctx, query, kind, tag, 160)
+	if err != nil {
+		return nil, err
+	}
+	perDoc := map[uuid.UUID]int{}
+	out := make([]ChunkHit, 0, limit)
+	for _, c := range ranked {
+		if perDoc[c.DocID] >= 2 {
+			continue
+		}
+		perDoc[c.DocID]++
+		out = append(out, c)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// SearchDocuments 返回文档级检索结果（供资料库页面与离线模式使用）。
+// 内部复用分块混合检索，再按文档聚合取最高分的分块摘要。
 func (s *Store) SearchDocuments(ctx context.Context, query, kind, tag string, limit int) ([]SearchHit, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
@@ -204,57 +384,31 @@ func (s *Store) SearchDocuments(ctx context.Context, query, kind, tag string, li
 		return hits, nil
 	}
 
-	like := "%" + q + "%"
-	rows, err := s.Pool.Query(ctx, `
-		WITH ranked AS (
-			SELECT
-				d.id,
-				d.kind,
-				d.rel_path,
-				d.title,
-				d.tags,
-				COALESCE(c.content, d.excerpt) AS snippet,
-				(
-					CASE WHEN d.title ILIKE $2 THEN 3.0 ELSE 0.0 END +
-					CASE WHEN c.content ILIKE $2 THEN 1.5 ELSE 0.0 END +
-					COALESCE(ts_rank(c.tsv, plainto_tsquery('simple', $1)), 0.0) * 2.0
-				) AS score,
-				ROW_NUMBER() OVER (PARTITION BY d.id ORDER BY (
-					CASE WHEN d.title ILIKE $2 THEN 3.0 ELSE 0.0 END +
-					CASE WHEN c.content ILIKE $2 THEN 1.5 ELSE 0.0 END +
-					COALESCE(ts_rank(c.tsv, plainto_tsquery('simple', $1)), 0.0) * 2.0
-				) DESC) AS rn
-			FROM documents d
-			LEFT JOIN document_chunks c ON c.doc_id = d.id
-			WHERE ($3 = '' OR d.kind = $3)
-			  AND ($4 = '' OR $4 = ANY(d.tags))
-			  AND (
-				d.title ILIKE $2
-				OR d.rel_path ILIKE $2
-				OR COALESCE(c.content, '') ILIKE $2
-				OR c.tsv @@ plainto_tsquery('simple', $1)
-			  )
-		)
-		SELECT id, kind, rel_path, title, tags, LEFT(snippet, 260), score
-		FROM ranked
-		WHERE rn = 1
-		ORDER BY score DESC
-		LIMIT $5
-	`, q, like, kind, tag, limit)
+	ranked, err := s.rankedChunkHits(ctx, q, kind, tag, 200)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	hits := make([]SearchHit, 0)
-	for rows.Next() {
-		var h SearchHit
-		if err := rows.Scan(&h.DocID, &h.Kind, &h.RelPath, &h.Title, &h.Tags, &h.Snippet, &h.Score); err != nil {
-			return nil, err
+	seen := map[uuid.UUID]bool{}
+	hits := make([]SearchHit, 0, limit)
+	for _, c := range ranked {
+		if seen[c.DocID] {
+			continue
 		}
-		hits = append(hits, h)
+		seen[c.DocID] = true
+		hits = append(hits, SearchHit{
+			DocID:   c.DocID,
+			Kind:    c.Kind,
+			RelPath: c.RelPath,
+			Title:   c.Title,
+			Tags:    c.Tags,
+			Snippet: textsearch.Snippet(c.Content, q, 260),
+			Score:   c.Score,
+		})
+		if len(hits) >= limit {
+			break
+		}
 	}
-	return hits, rows.Err()
+	return hits, nil
 }
 
 func (s *Store) GetMemoryGraph(ctx context.Context) (GraphData, error) {
@@ -262,7 +416,7 @@ func (s *Store) GetMemoryGraph(ctx context.Context) (GraphData, error) {
 		Nodes: make([]GraphNode, 0),
 		Edges: make([]GraphEdge, 0),
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id::text, title, kind, rel_path FROM documents WHERE kind = 'memory' ORDER BY title`)
+	rows, err := s.Pool.Query(ctx, `SELECT id::text, title, kind, rel_path FROM documents WHERE kind = 'memory' AND lower(rel_path) LIKE '%.md' ORDER BY title`)
 	if err != nil {
 		return graph, err
 	}

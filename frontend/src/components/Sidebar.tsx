@@ -15,7 +15,6 @@ import {
   Sun,
   Moon,
   Trash2,
-  FolderOpen,
   Folder,
   ChevronRight,
   ChevronDown,
@@ -29,7 +28,7 @@ import {
   Copy,
   X,
 } from 'lucide-react'
-import { api, getWailsBridge, type SessionSearchHit } from '../lib/api'
+import { api, type SessionSearchHit } from '../lib/api'
 import { useAppStore, type NavTarget } from '../store/useAppStore'
 
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -63,9 +62,6 @@ export function Sidebar() {
     deleteChatGroup,
     setSpotlightOpen,
     setSettingsOpen,
-    setWorkspaceModalOpen,
-    workspaces,
-    activeWorkspaceID,
     theme,
     setTheme,
     pushToast,
@@ -130,7 +126,6 @@ export function Sidebar() {
   const readySkillsCount = skills.filter((s) => s.is_ready).length
   const stagingPluginsCount = plugins.filter((p) => p.status === 'staging').length
   const dynamicPlugins = plugins.filter((p) => p.status === 'active' && p.sidebar_entry)
-  const activeWs = workspaces.find((w) => w.id === activeWorkspaceID)
 
   const navItems: { id: NavTarget; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
     { id: 'calendar', label: '今日日历', icon: CalendarDays, badge: activeEventsCount || undefined },
@@ -465,28 +460,9 @@ export function Sidebar() {
         </div>
       </div>
 
-      {/* Bottom workspace & settings */}
-      <div className="mt-2 flex items-center justify-between border-t border-[var(--border-hairline)] pt-2.5">
-        <button
-          onClick={() => setWorkspaceModalOpen(true)}
-          title="配置工作区读取与产出目录"
-          className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.07]"
-        >
-          <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">{activeWs?.name || '默认工作区'}</span>
-        </button>
-
+      {/* Bottom quick actions: 靠左排列，保持简洁 */}
+      <div className="mt-2 flex items-center justify-start border-t border-[var(--border-hairline)] pt-2.5">
         <div className="flex items-center gap-0.5">
-          <button
-            onClick={() => {
-              const bridge = getWailsBridge()
-              if (bridge?.OpenWorkspace) void bridge.OpenWorkspace()
-            }}
-            title="在资源管理器打开"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-black/[0.05] hover:text-[var(--text-primary)] dark:hover:bg-white/[0.07]"
-          >
-            <Folder className="h-3.5 w-3.5" />
-          </button>
           <button
             onClick={() => setTheme(nextTheme)}
             title="切换浅色/深色"
@@ -509,7 +485,7 @@ export function Sidebar() {
         <div
           style={{ left: menuState.x, top: menuState.y }}
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-52 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 p-1.5 text-[12.5px] shadow-[var(--shadow-float)] backdrop-blur-md"
+          className="fixed z-50 w-52 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] shadow-[var(--shadow-float)]"
         >
           <button
             onClick={() => {
@@ -616,7 +592,7 @@ export function Sidebar() {
       {/* Group Delete Confirmation Modal */}
       {confirmDeleteGroup && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 "
           onClick={() => setConfirmDeleteGroup(null)}
         >
           <div

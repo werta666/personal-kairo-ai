@@ -99,7 +99,8 @@ func extractXLSX(path string) (string, error) {
 		}
 		b, _ := io.ReadAll(rc)
 		_ = rc.Close()
-		out.WriteString("[" + filepath.Base(sf.Name) + "]\n")
+		// 表头不带 .xml 扩展名，避免 "xml" 等无意义词污染检索索引。
+		out.WriteString("[" + strings.TrimSuffix(filepath.Base(sf.Name), ".xml") + "]\n")
 		out.WriteString(parseXLSXSheet(b, shared))
 		out.WriteString("\n")
 	}
@@ -188,8 +189,11 @@ func parseXLSXSharedStrings(data []byte) []string {
 
 func parseXLSXSheet(data []byte, shared []string) string {
 	type cell struct {
-		T string `xml:"t,attr"`
-		V string `xml:"v"`
+		T  string `xml:"t,attr"`
+		V  string `xml:"v"`
+		IS struct {
+			T string `xml:"t"`
+		} `xml:"is"`
 	}
 	type row struct {
 		Cells []cell `xml:"c"`
@@ -204,16 +208,23 @@ func parseXLSXSheet(data []byte, shared []string) string {
 		vals := make([]string, 0, len(r.Cells))
 		for _, c := range r.Cells {
 			val := strings.TrimSpace(c.V)
-			if c.T == "s" && val != "" {
-				var idx int
-				for _, ch := range val {
-					if ch >= '0' && ch <= '9' {
-						idx = idx*10 + int(ch-'0')
+			switch c.T {
+			case "s":
+				// 共享字符串：v 存的是 sharedStrings 里的下标
+				if val != "" {
+					var idx int
+					for _, ch := range val {
+						if ch >= '0' && ch <= '9' {
+							idx = idx*10 + int(ch-'0')
+						}
+					}
+					if idx >= 0 && idx < len(shared) {
+						val = shared[idx]
 					}
 				}
-				if idx >= 0 && idx < len(shared) {
-					val = shared[idx]
-				}
+			case "inlineStr":
+				// 内联字符串：文字直接写在 <is><t> 里，没有 <v>（WPS 等常见写法）。
+				val = strings.TrimSpace(c.IS.T)
 			}
 			if val != "" {
 				vals = append(vals, val)

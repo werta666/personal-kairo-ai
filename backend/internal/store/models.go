@@ -17,6 +17,8 @@ type AppSettings struct {
 	HarnessAutoPropose bool   `json:"harness_auto_propose"`
 	Theme              string `json:"theme"`
 	WorkspaceDir       string `json:"workspace_dir"`
+	// SystemPrompt 用户自定义系统提示词，每轮会追加注入在内置提示词之后。
+	SystemPrompt string `json:"system_prompt"`
 }
 
 // ReasoningLevel maps a UI tier label to the raw API parameter value.
@@ -62,18 +64,19 @@ type LLMProvider struct {
 }
 
 type Document struct {
-	ID          uuid.UUID       `json:"id"`
-	Kind        string          `json:"kind"` // library | memory | inbox
-	RelPath     string          `json:"rel_path"`
-	Title       string          `json:"title"`
-	MimeType    string          `json:"mime_type"`
-	SizeBytes   int64           `json:"size_bytes"`
-	SHA256      string          `json:"sha256"`
-	Tags        []string        `json:"tags"`
-	Frontmatter json.RawMessage `json:"frontmatter"`
-	Excerpt     string          `json:"excerpt"`
-	MTime       time.Time       `json:"mtime"`
-	CreatedAt   time.Time       `json:"created_at"`
+	ID           uuid.UUID       `json:"id"`
+	Kind         string          `json:"kind"` // library | memory | inbox
+	RelPath      string          `json:"rel_path"`
+	Title        string          `json:"title"`
+	MimeType     string          `json:"mime_type"`
+	SizeBytes    int64           `json:"size_bytes"`
+	SHA256       string          `json:"sha256"`
+	Tags         []string        `json:"tags"`
+	Frontmatter  json.RawMessage `json:"frontmatter"`
+	Excerpt      string          `json:"excerpt"`
+	MTime        time.Time       `json:"mtime"`
+	CreatedAt    time.Time       `json:"created_at"`
+	IndexVersion int             `json:"-"` // 内部字段：索引结构版本号，用于旧数据自动重建索引
 }
 
 type SearchHit struct {
@@ -84,6 +87,42 @@ type SearchHit struct {
 	Tags    []string  `json:"tags"`
 	Snippet string    `json:"snippet"`
 	Score   float64   `json:"score"`
+}
+
+// ChunkRecord 是写入 document_chunks 表的一条结构化分块。
+type ChunkRecord struct {
+	Content string // 分块正文（保持原文）
+	Heading string // 所属 Markdown 标题路径，如 "经营复盘 > 核心指标"
+	Tokens  string // 预分词后的检索词串（空格分隔，供 PostgreSQL tsvector simple 配置索引）
+}
+
+// ChunkHit 是面向 RAG 的分块级检索结果：直接携带完整分块正文与章节定位，模型无需二次猜测。
+type ChunkHit struct {
+	DocID      uuid.UUID `json:"doc_id"`
+	Kind       string    `json:"kind"`
+	RelPath    string    `json:"rel_path"`
+	Title      string    `json:"title"`
+	Tags       []string  `json:"tags"`
+	Heading    string    `json:"heading,omitempty"`
+	ChunkIndex int       `json:"chunk_index"`
+	Content    string    `json:"content"`
+	Score      float64   `json:"score"`
+}
+
+// MemoryItem 是自动沉淀/手动维护的结构化长期记忆条目。
+type MemoryItem struct {
+	ID         uuid.UUID  `json:"id"`
+	Kind       string     `json:"kind"` // profile | preference | fact | event
+	Title      string     `json:"title"`
+	Content    string     `json:"content"`
+	Tags       []string   `json:"tags"`
+	Source     string     `json:"source"` // chat | manual
+	SessionID  *uuid.UUID `json:"session_id,omitempty"`
+	Importance int        `json:"importance"`
+	Status     string     `json:"status"` // active | archived
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 }
 
 type Backlink struct {
@@ -263,6 +302,16 @@ type ContextBreakdown struct {
 	ToolOutputs int `json:"tool_outputs"`
 }
 
+// SourceRef 记录一轮回答中实际引用的知识库来源（由 search_vault 工具结果聚合而来），
+// 前端据此在 AI 结论下方渲染“溯源卡片”，点击可查看原文。
+type SourceRef struct {
+	DocID   string `json:"doc_id"`
+	Title   string `json:"title"`
+	Kind    string `json:"kind"`
+	RelPath string `json:"rel_path,omitempty"`
+	Heading string `json:"heading,omitempty"`
+}
+
 type ChatTelemetry struct {
 	ID               int64            `json:"id"`
 	SessionID        uuid.UUID        `json:"session_id"`
@@ -281,6 +330,7 @@ type ChatTelemetry struct {
 	UsageSource      string           `json:"usage_source"`
 	Breakdown        ContextBreakdown `json:"breakdown"`
 	Trace            []TraceStep      `json:"trace"`
+	Sources          []SourceRef      `json:"sources,omitempty"`
 	ErrorMessage     string           `json:"error_message,omitempty"`
 	CreatedAt        time.Time        `json:"created_at"`
 }

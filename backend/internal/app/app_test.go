@@ -55,7 +55,7 @@ func TestKairoEndToEnd(t *testing.T) {
 	}
 
 	docxBytes := makeMinimalDOCX(t, "云帆智能项目周度进展汇报与里程碑")
-	docxDoc, err := application.Vault.ArchiveUpload(ctx, "library", "项目汇报.docx", bytes.NewReader(docxBytes))
+	docxDoc, err := application.Vault.ArchiveUpload(ctx, "memory", "项目汇报.docx", bytes.NewReader(docxBytes))
 	if err != nil {
 		t.Fatalf("archive docx failed: %v", err)
 	}

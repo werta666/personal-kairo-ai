@@ -25,6 +25,7 @@ import (
 	"kairo/backend/internal/config"
 	"kairo/backend/internal/exporter"
 	"kairo/backend/internal/store"
+	"kairo/backend/internal/textsearch"
 	"kairo/backend/internal/vault"
 )
 
@@ -149,7 +150,25 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 			OutputDir: filepath.Join(a.cfg.WorkspaceDir, "outputs"),
 		}
 	}
+	// 工作区配置只暴露产出目录，读取范围固定使用资料库与记忆库；
+	// 若旧数据或新建工作区没有填写读取目录/产出目录，这里补齐默认值，保证 Agent 始终可读资料并正常产出。
+	if len(wsProfile.ReadDirs) == 0 {
+		wsProfile.ReadDirs = []string{filepath.Join(a.cfg.WorkspaceDir, "library"), filepath.Join(a.cfg.WorkspaceDir, "memory")}
+	}
+	if strings.TrimSpace(wsProfile.OutputDir) == "" {
+		wsProfile.OutputDir = filepath.Join(a.cfg.WorkspaceDir, "outputs")
+	}
 	scopedFS := NewScopedWorkspaceFS(a.cfg.WorkspaceDir, wsProfile.ReadDirs, wsProfile.OutputDir)
+	// 模型有时会用通用 write_file/edit_file 直接往 outputs/ 写文件（而不是 write_output_file），
+	// 这里统一登记为产物，让前端能在结论后展示结果卡片、产出区也能看到。
+	turnOutputs := map[string]bool{}
+	scopedFS.SetOutputFileHook(func(absPath string) {
+		if absPath == "" || turnOutputs[absPath] {
+			return
+		}
+		turnOutputs[absPath] = true
+		a.registerAgentOutputFile(ctx, absPath)
+	})
 	perm := NormalizePermission(opts.Permission)
 	if perm == PermFull {
 		scopedFS.AllowReadRootWrites()
@@ -164,7 +183,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		msg := fmt.Sprintf("模型初始化失败：%v。请在设置中检查服务商地址与 API Key。", err)
 		emit(StreamEvent{Type: "delta", Content: msg})
 		_, _ = a.store.AppendChatMessage(ctx, sessionID, "assistant", msg, nil)
-		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, meta.ContextWindow, "error", startTime, time.Now(), 0, 0, 0, 0, "estimated", store.ContextBreakdown{}, nil, err.Error(), emit)
+		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, meta.ContextWindow, "error", startTime, time.Now(), 0, 0, 0, 0, "estimated", store.ContextBreakdown{}, nil, nil, err.Error(), emit)
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
@@ -182,27 +201,43 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		}
 		pTok := bd.System + bd.Tools + bd.Skills + bd.History + bd.ToolOutputs
 		cTok := estimateTokens(reply)
-		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, "local-vault-search", meta.ContextWindow, "ok", startTime, firstTok, pTok, cTok, 0, pTok+cTok, "estimated", bd, trace, "", emit)
+		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, "local-vault-search", meta.ContextWindow, "ok", startTime, firstTok, pTok, cTok, 0, pTok+cTok, "estimated", bd, trace, nil, "", emit)
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
 
-	historyMsgs, err := a.store.ListChatMessages(ctx, sessionID)
+	// 读取会话的滚动上下文摘要与增量历史：
+	// 如果之前触发过自动压缩，只需要加载“摘要 + 摘要覆盖边界之后的新消息”，
+	// 这样长对话不会因为历史无限增长而撑爆模型上下文。
+	ctxSummary, ctxUptoID, ctxErr := a.store.GetChatContext(ctx, sessionID)
+	if ctxErr != nil {
+		ctxSummary, ctxUptoID = "", 0
+	}
+	var historyMsgs []store.ChatMessage
+	if ctxSummary != "" && ctxUptoID > 0 {
+		historyMsgs, err = a.store.ListChatMessagesAfter(ctx, sessionID, ctxUptoID)
+	} else {
+		historyMsgs, err = a.store.ListChatMessages(ctx, sessionID)
+	}
 	if err != nil {
 		return err
 	}
+	// 记录本轮从数据库加载到的最后一条消息 ID：若中途触发压缩，摘要将覆盖到这条消息为止。
+	var lastLoadedMsgID int64
+	if len(historyMsgs) > 0 {
+		lastLoadedMsgID = historyMsgs[len(historyMsgs)-1].ID
+	}
 	var einoHistory []*schema.Message
-	start := 0
-	if len(historyMsgs) > 16 {
-		start = len(historyMsgs) - 16
+	if ctxSummary != "" {
+		// 把历史摘要作为上下文前缀注入，让模型知道较早对话中的结论与约束。
+		einoHistory = append(einoHistory, schema.UserMessage("【此前对话摘要（系统自动压缩自更早的聊天记录）】\n"+ctxSummary))
 	}
 	var historyTokens int
-	slice := historyMsgs[start:]
-	for idx, m := range slice {
+	for idx, m := range historyMsgs {
 		historyTokens += estimateTokens(m.Content)
 		switch m.Role {
 		case "user":
-			isLatestUser := idx == len(slice)-1
+			isLatestUser := idx == len(historyMsgs)-1
 			msgText := m.Content
 			if isLatestUser && len(opts.Attachments) > 0 {
 				if attachBlock := a.buildAttachmentBlock(ctx, scopedFS, opts.Attachments); attachBlock != "" {
@@ -262,29 +297,29 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		handlers = append(handlers, fmw)
 	}
 
-	instruction := fmt.Sprintf(`你是 Kairo（开罗），一个克制、高效、懂用户工作节奏的个人桌面 AI 助手。
-当前日期时间：%s
-当前工作区：%s
-当前权限模式：%s
-内容读取目录：%s
-产出内容目录：%s
-内建目录：library/（资料库）、memory/（Obsidian 双链记忆库）、skills/（自编排技能）、outputs/（默认产出区）、harness/（模块扩展）。
+	instruction := RenderBaseInstruction(opts.Mode)
+	// 运行上下文只补一行当前时间（用于“明天 10 点”等相对时间换算），其余目录/权限由工具在执行时自行处理。
+	instruction += "\n\n运行上下文：当前时间 " + time.Now().Format("2006-01-02 15:04") + "。"
 
-原则：
-1. 优先调用工具（search_vault / read_document / list_workspace_files / skill / calendar_manage / write_output_file）查询真实资料或交付成果，不编造内容。
-2. 遇到 .xlsx/.docx/.pptx/.csv 表格或文档，优先使用 read_document 分段读取完整 Markdown 表格，再用 write_output_file 输出新的 .md/.xlsx/.docx/.html 文件到产出目录（不直接破坏原文件）。
-3. 回答简洁、结构清晰、默认中文。`,
-		time.Now().Format("2006-01-02 15:04"),
-		wsProfile.Name,
-		PermissionLabel(perm),
-		strings.Join(wsProfile.ReadDirs, "; "),
-		wsProfile.OutputDir,
-	)
-	switch opts.Mode {
-	case "retrieval":
-		instruction += "\n\n【当前对话模式：记忆与资料检索】请优先检索 library/ 与 memory/ 真实记录并附出处。"
-	case "create":
-		instruction += "\n\n" + createModeGuide
+	// 注入用户在设置里自定义的系统提示词（追加在内置核心提示词之后）。
+	if st, stErr := a.store.GetSettings(ctx, a.cfg); stErr == nil {
+		if custom := strings.TrimSpace(st.SystemPrompt); custom != "" {
+			instruction += "\n\n【用户自定义系统提示词（请优先遵循）】\n" + custom
+		}
+	}
+
+	// 注入长期记忆：核心画像/偏好始终带上，与当前问题相关的记忆按相关度补充。
+	if memBlock := a.recallMemoryBlock(ctx, userText); memBlock != "" {
+		instruction += memBlock
+	}
+
+	// 接入 Eino 官方 summarization 中间件：上下文接近模型窗口上限时自动压缩历史并落库。
+	var compressState *compressionState
+	if sumMW, st, sumErr := a.buildSummarizationMiddleware(
+		ctx, cm, sessionID, lastLoadedMsgID, meta.ContextWindow, instruction, len(toolsList), emit,
+	); sumErr == nil {
+		handlers = append(handlers, sumMW)
+		compressState = st
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
@@ -314,6 +349,10 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	var fullReply strings.Builder
 	var toolLogs []map[string]string
 	var trace []store.TraceStep
+	// roundSources 聚合本轮 search_vault 实际命中的知识库文档（按 doc_id 去重），
+	// 持久化到遥测后由前端渲染“溯源卡片”，保证来源可点击、可验证。
+	var roundSources []store.SourceRef
+	seenSources := map[string]bool{}
 	activeToolStarts := map[string]time.Time{}
 
 	var firstTokenAt time.Time
@@ -375,6 +414,10 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 				Summary:    summary,
 			})
 			emit(StreamEvent{Type: "tool_end", Tool: toolName, Duration: durMs, Summary: summary})
+			// search_vault 返回 JSON（chunks/memories）：提取命中的知识库文档作为本轮溯源来源。
+			if toolName == "search_vault" && mv.Message != nil {
+				appendVaultSources(mv.Message.Content, &roundSources, seenSources)
+			}
 			if mv.Message != nil && (toolName == "propose_harness_plugin" || toolName == "update_harness_plugin" || toolName == "create_or_update_skill") {
 				if kind, artID, artName := parseToolArtifact(toolName, mv.Message.Content); artID != "" {
 					emit(StreamEvent{
@@ -447,6 +490,22 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	tcJSON, _ := json.Marshal(toolLogs)
 	_, _ = a.store.AppendChatMessage(ctx, sessionID, "assistant", replyStr, tcJSON)
 
+	// 线上模型正常完成时，异步从本轮对话沉淀长期记忆（不阻塞当前回复）。
+	if runErrMsg == "" {
+		a.extractMemoriesAsync(sessionID, cm, userText, replyStr)
+	}
+
+	// 若本轮触发了上下文自动压缩，记录到可观测轨迹并按摘要更新历史占用估算。
+	if compressState != nil && compressState.compressed {
+		trace = append(trace, store.TraceStep{
+			Type:    "context",
+			Name:    "context_compress",
+			Status:  "ok",
+			Summary: shortRunes(compressState.summary, 120),
+		})
+		historyTokens = textsearch.EstimateTokens(compressState.summary)
+	}
+
 	bd := store.ContextBreakdown{
 		System:      estimateTokens(instruction),
 		Tools:       len(toolsList) * 95,
@@ -466,7 +525,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	if runErrMsg != "" {
 		status = "error"
 	}
-	a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, meta.ContextWindow, status, startTime, firstTokenAt, promptTokens, completionTokens, cachedTokens, totalTokens, usageSource, bd, trace, runErrMsg, emit)
+	a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, meta.ContextWindow, status, startTime, firstTokenAt, promptTokens, completionTokens, cachedTokens, totalTokens, usageSource, bd, trace, roundSources, runErrMsg, emit)
 	emit(StreamEvent{Type: "done"})
 	return nil
 }
@@ -484,6 +543,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 	usageSource string,
 	bd store.ContextBreakdown,
 	trace []store.TraceStep,
+	sources []store.SourceRef,
 	errMsg string,
 	emit func(StreamEvent),
 ) {
@@ -521,6 +581,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 		UsageSource:      usageSource,
 		Breakdown:        bd,
 		Trace:            trace,
+		Sources:          sources,
 		ErrorMessage:     errMsg,
 	}
 	_ = a.store.AppendChatTelemetry(ctx, tel)
@@ -532,17 +593,89 @@ func (a *AgentService) finishAndSaveTelemetry(
 	})
 }
 
+// appendVaultSources 从 search_vault 的工具输出 JSON 中提取命中的知识库文档，
+// 按 doc_id 去重后追加到本轮来源列表（每轮最多记录 8 个来源，避免卡片过长）。
+func appendVaultSources(toolOutput string, out *[]store.SourceRef, seen map[string]bool) {
+	var parsed struct {
+		Chunks []store.ChunkHit `json:"chunks"`
+	}
+	if err := json.Unmarshal([]byte(toolOutput), &parsed); err != nil {
+		return
+	}
+	for _, c := range parsed.Chunks {
+		if c.DocID == uuid.Nil || seen[c.DocID.String()] {
+			continue
+		}
+		seen[c.DocID.String()] = true
+		*out = append(*out, store.SourceRef{
+			DocID:   c.DocID.String(),
+			Title:   c.Title,
+			Kind:    c.Kind,
+			RelPath: c.RelPath,
+			Heading: c.Heading,
+		})
+		if len(*out) >= 8 {
+			return
+		}
+	}
+}
+
+// registerAgentOutputFile 把 Agent 通过通用文件工具（write_file/edit_file）写入产出目录的文件登记为产物，
+// 这样即使模型没有调用 write_output_file，对话结论后也会出现结果卡片，产出区也能统一查看与打开文件夹。
+func (a *AgentService) registerAgentOutputFile(ctx context.Context, absPath string) {
+	base := filepath.Base(absPath)
+	title := strings.TrimSuffix(base, filepath.Ext(base))
+	if strings.TrimSpace(title) == "" {
+		title = base
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), ".")
+	if ext == "" {
+		ext = "txt"
+	}
+	rel := filepath.ToSlash(absPath)
+	if r, err := filepath.Rel(a.cfg.WorkspaceDir, absPath); err == nil && !strings.HasPrefix(r, "..") {
+		rel = filepath.ToSlash(r)
+	}
+	rec := store.OutputRecord{
+		ID:        uuid.New(),
+		SkillID:   "agent",
+		Title:     title,
+		RelPath:   rel,
+		Format:    ext,
+		Formats:   []string{ext},
+		CreatedAt: time.Now(),
+	}
+	if err := a.store.CreateOutput(ctx, &rec); err != nil {
+		return
+	}
+	if a.onOutput != nil {
+		a.onOutput(rec)
+	}
+}
+
 func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfile, scopedFS *WorkspaceFS, allowSelfExtend bool, perm string) ([]tool.BaseTool, error) {
 	type searchVaultIn struct {
 		Query string `json:"query" jsonschema:"required,description=搜索关键词或自然语言问题"`
-		Kind  string `json:"kind,omitempty" jsonschema:"description=可选过滤：library 或 memory"`
+		Kind  string `json:"kind,omitempty" jsonschema:"description=可选过滤：knowledge（知识库，默认且唯一参与 RAG 索引的范围）"`
 	}
-	searchTool, err := utils.InferTool("search_vault", "检索 Kairo 资料库和 Obsidian 记忆库中的相关内容", func(ctx context.Context, in searchVaultIn) (any, error) {
-		hits, err := a.store.SearchDocuments(ctx, in.Query, in.Kind, "", 8)
+	searchTool, err := utils.InferTool("search_vault", "检索 Kairo 知识库（支持中文自然语言提问），返回带章节标题的分块正文与相关长期记忆（解析记录不参与检索）", func(ctx context.Context, in searchVaultIn) (any, error) {
+		kindFilter := strings.TrimSpace(in.Kind)
+		if kindFilter == "knowledge" {
+			kindFilter = "memory"
+		}
+		// RAG 升级：返回分块级完整内容（800 字左右），模型拿到线索即可直接引用，无需再猜原文。
+		chunks, err := a.store.SearchChunks(ctx, in.Query, kindFilter, "", 8)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"hits": hits}, nil
+		// 同时返回结构化长期记忆；知识库笔记与长期记忆互补。
+		memories := []store.MemoryItem{}
+		if kindFilter == "" || kindFilter == "memory" {
+			if mems, mErr := a.store.SearchMemories(ctx, in.Query, 5); mErr == nil {
+				memories = mems
+			}
+		}
+		return map[string]any{"chunks": chunks, "memories": memories}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -645,11 +778,11 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 	}
 
 	type writeOutIn struct {
-		Filename string `json:"filename" jsonschema:"required,description=输出文件名，支持 .md / .docx / .xlsx / .html"`
+		Filename string `json:"filename" jsonschema:"required,description=输出文件名，支持 .md / .txt / .docx / .xlsx / .html"`
 		Title    string `json:"title" jsonschema:"required,description=文档或报表标题"`
 		Content  string `json:"content" jsonschema:"required,description=完整文本或 Markdown 内容（写入 .xlsx 时包含 Markdown 表格）"`
 	}
-	writeOutputTool, err := utils.InferTool("write_output_file", "将生成的文档或报表写入当前工作区产出目录（自动支持导出 .md / .docx / .xlsx / .html）并登记到产出区", func(ctx context.Context, in writeOutIn) (any, error) {
+	writeOutputTool, err := utils.InferTool("write_output_file", "将生成的文档或报表写入当前工作区产出目录（自动支持导出 .md / .txt / .docx / .xlsx / .html）并登记到产出区", func(ctx context.Context, in writeOutIn) (any, error) {
 		outDir := strings.TrimSpace(ws.OutputDir)
 		if outDir == "" {
 			outDir = filepath.Join(a.cfg.WorkspaceDir, "outputs")
@@ -713,7 +846,7 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		Content string   `json:"content" jsonschema:"required,description=Markdown 正文，可使用 [[其他笔记]] 建立双链"`
 		Tags    []string `json:"tags,omitempty" jsonschema:"description=标签列表"`
 	}
-	saveMemoryTool, err := utils.InferTool("save_memory", "将重要结论或知识整理保存为类 Obsidian 双链 Markdown 记忆笔记", func(ctx context.Context, in saveMemoryIn) (any, error) {
+	saveMemoryTool, err := utils.InferTool("save_memory", "将重要结论或知识整理保存为知识库内的 Markdown 双链笔记（同时写入结构化长期记忆）", func(ctx context.Context, in saveMemoryIn) (any, error) {
 		var sb strings.Builder
 		if len(in.Tags) > 0 {
 			sb.WriteString("---\ntags:\n")
@@ -726,6 +859,18 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		doc, err := a.vault.SaveMemoryNote(ctx, in.Title, sb.String())
 		if err != nil {
 			return nil, err
+		}
+		// 同步写入结构化长期记忆表（自动去重合并），使这条手动记忆进入每轮自动召回与管理列表。
+		existing, _ := a.store.ListMemories(ctx, "", 500)
+		item := saveExtractedMemory(ctx, a.store, uuid.Nil, "manual", memoryExtraction{
+			Kind:       "fact",
+			Title:      in.Title,
+			Content:    in.Content,
+			Tags:       in.Tags,
+			Importance: 4,
+		}, &existing)
+		if item != nil {
+			return map[string]any{"saved_path": doc.RelPath, "doc_id": doc.ID, "memory_id": item.ID}, nil
 		}
 		return map[string]any{"saved_path": doc.RelPath, "doc_id": doc.ID}, nil
 	})
@@ -895,6 +1040,32 @@ func (a *AgentService) offlineReply(ctx context.Context, userText string, st sto
 	}
 	b.WriteString("\n点击左下角「**设置**」填入 DeepSeek / OpenAI 兼容 API Key 后，即可启用完整 Eino ADK 多步推理与真实 Token/缓存监控。")
 	return b.String(), trace
+}
+
+// RenderBaseInstruction 渲染精简后的内置核心系统提示词：只保留身份与工具使用原则。
+// 当前时间、工作区、权限、目录等运行上下文不写死在提示词里，由运行时/工具在执行时提供。
+func RenderBaseInstruction(mode string) string {
+	instruction := `你是 Kairo，本地优先的个人桌面 AI 助手。回答简洁、结构清晰，默认中文，先给结论再给依据。
+
+原则：
+1. 查资料/找文件 → search_vault（知识库）、read_document；基于真实结果回答并标出处，不编造。
+2. 提到 Skill、技能、流程、模板或例行报表 → 先用 skill 工具查看状态并按说明执行。
+3. 生成或修改文档/报表 → write_output_file 写入产出目录并登记产物；读取表格用 read_document 分段读；不破坏原资料。
+4. 要求记住、长期偏好、身份或关键事实 → save_memory；日程、提醒、周期任务 → calendar_manage。
+5. 新增功能模块或技能 → propose_harness_plugin / create_or_update_skill，等待用户审批。
+6. 不确定路径或内容 → 先用 list_workspace_files 或文件工具确认，不猜测。`
+	switch mode {
+	case "retrieval":
+		instruction += "\n\n当前为记忆与资料检索模式：优先检索资料库与记忆库，并附出处。"
+	case "create":
+		instruction += "\n\n" + createModeGuide
+	}
+	return instruction
+}
+
+// EstimateTokens 对外暴露 token 预估，供设置页统计系统提示词注入开销。
+func EstimateTokens(s string) int {
+	return estimateTokens(s)
 }
 
 func estimateTokens(s string) int {

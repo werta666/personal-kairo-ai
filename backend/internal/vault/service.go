@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"kairo/backend/internal/store"
+	"kairo/backend/internal/textsearch"
 )
 
 // OnArchivedHook is notified whenever a file is indexed or newly archived.
@@ -193,7 +194,7 @@ func (s *Service) IndexFile(ctx context.Context, absPath string, emitHook bool) 
 	if err != nil {
 		return nil, err
 	}
-	if existing != nil && existing.SHA256 == sum {
+	if existing != nil && existing.SHA256 == sum && existing.IndexVersion >= store.CurrentIndexVersion {
 		return existing, nil
 	}
 
@@ -233,7 +234,24 @@ func (s *Service) IndexFile(ctx context.Context, absPath string, emitHook bool) 
 		bodyForChunks = parsed.Body
 	}
 
-	chunks := ChunkText(bodyForChunks, 800, 120)
+	// 只有知识库（memory/，包含笔记与解析导入的文件）进入 RAG 分块索引；
+	// library/ 作为「解析记录」只保留文档元数据与解析文本，不生成检索分块。
+	var chunks []store.ChunkRecord
+	if kind != "library" {
+		// 结构感知分块：按标题/段落/表格/代码块切分，每个分块额外生成中文二元检索词。
+		textChunks := ChunkDocument(bodyForChunks, 800, 120)
+		chunks = make([]store.ChunkRecord, 0, len(textChunks))
+		for _, tc := range textChunks {
+			// 检索词同时包含“标题 + 章节路径 + 分块正文”，使标题命中与章节检索都能生效；
+			// 排序阶段再由 Go 侧区分标题覆盖度与正文覆盖度，避免标题命中淹没正文差异。
+			tokens := textsearch.TokensText(doc.Title + " " + tc.Heading + " " + tc.Content)
+			chunks = append(chunks, store.ChunkRecord{
+				Content: tc.Content,
+				Heading: tc.Heading,
+				Tokens:  tokens,
+			})
+		}
+	}
 	if err := s.store.UpsertDocument(ctx, doc, chunks, wikiLinks); err != nil {
 		return nil, err
 	}

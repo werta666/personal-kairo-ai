@@ -35,12 +35,12 @@ export function DropZonePill() {
       setUploading(true)
       try {
         for (const f of files) {
-          await api.uploadFile(f, { folder: 'library' })
+          await api.uploadFile(f, { folder: 'memory' })
         }
         await Promise.all([refreshVault(), refreshSkills()])
         pushToast({
-          title: '已归档至资料库',
-          body: `成功入库 ${files.length} 个文件，已自动检查 Skill 收集槽位`,
+          title: '已导入知识库',
+          body: `已解析并导入 ${files.length} 个文件，参与 RAG 检索并检查 Skill 槽位`,
           kind: 'success',
         })
       } catch (err: any) {
@@ -66,10 +66,10 @@ export function DropZonePill() {
 
   return (
     <div className="pointer-events-none fixed inset-x-0 top-5 z-50 flex justify-center">
-      <div className="flex items-center gap-3 rounded-full border border-[var(--accent)]/30 bg-[var(--bg-surface)]/95 px-5 py-2.5 shadow-[var(--shadow-float)] backdrop-blur-md">
+      <div className="flex items-center gap-3 rounded-full border border-[var(--accent)]/30 bg-[var(--bg-surface)] px-5 py-2.5 shadow-[var(--shadow-float)]">
         <UploadCloud className="h-5 w-5 text-[var(--accent)]" />
         <span className="text-[13px] font-medium">
-          {uploading ? '正在归档并匹配 Skill 槽位...' : '松手即可归档至资料库，自动匹配 Skill 收集槽位'}
+          {uploading ? '正在解析并导入知识库...' : '松手即可导入知识库（解析并索引），自动匹配 Skill 收集槽位'}
         </span>
       </div>
     </div>
