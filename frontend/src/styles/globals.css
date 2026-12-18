@@ -173,16 +173,44 @@ body,
   border-radius: 0 8px 8px 0;
 }
 .markdown-body table {
+  display: block;
   width: 100%;
-  border-collapse: collapse;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: separate;
+  border-spacing: 0;
   margin: 0.75rem 0;
-  font-size: 0.9rem;
+  font-size: 0.84rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
 }
 .markdown-body th,
 .markdown-body td {
   text-align: left;
-  padding: 0.55rem 0.7rem;
+  padding: 0.5rem 0.75rem;
   border-bottom: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
+  vertical-align: top;
+}
+.markdown-body th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.markdown-body td {
+  min-width: 72px;
+  max-width: 320px;
+  word-break: break-word;
+}
+.markdown-body th:last-child,
+.markdown-body td:last-child {
+  border-right: none;
+}
+.markdown-body tbody tr:last-child td {
+  border-bottom: none;
+}
+.markdown-body tbody tr:hover td {
+  background: var(--accent-soft);
 }
 .markdown-body .wikilink {
   color: var(--accent);

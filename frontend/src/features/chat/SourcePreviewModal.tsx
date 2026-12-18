@@ -14,6 +14,8 @@ function docTypeMeta(relPath: string): { label: string; color: string } {
       return { label: 'DOCX', color: '#2B7CD3' }
     case 'xlsx':
       return { label: 'XLSX', color: '#1E9E66' }
+    case 'xls':
+      return { label: 'XLS', color: '#1E9E66' }
     case 'pptx':
       return { label: 'PPTX', color: '#E0662E' }
     case 'csv':

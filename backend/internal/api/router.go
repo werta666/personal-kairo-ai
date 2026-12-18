@@ -472,7 +472,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, 200, sk)
 		})
 		r.Post("/skills/import-file", func(w http.ResponseWriter, r *http.Request) {
-			if err := r.ParseMultipartForm(16 << 20); err != nil {
+			if err := r.ParseMultipartForm(64 << 20); err != nil {
 				writeErr(w, 400, err)
 				return
 			}
@@ -482,7 +482,7 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			defer file.Close()
-			data, err := io.ReadAll(io.LimitReader(file, 16<<20))
+			data, err := io.ReadAll(io.LimitReader(file, 64<<20))
 			if err != nil {
 				writeErr(w, 400, err)
 				return
@@ -493,6 +493,144 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			writeJSON(w, 200, sk)
+		})
+		r.Post("/skills/import-files", func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseMultipartForm(64 << 20); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if r.MultipartForm == nil || len(r.MultipartForm.File["file"]) == 0 {
+				writeErr(w, 400, fmt.Errorf("未收到任何上传文件"))
+				return
+			}
+			fileHeaders := r.MultipartForm.File["file"]
+			relPaths := r.MultipartForm.Value["paths"]
+			folderName := strings.TrimSpace(r.FormValue("folder_name"))
+
+			fileMap := make(map[string][]byte, len(fileHeaders))
+			var total int64
+			for i, fh := range fileHeaders {
+				f, err := fh.Open()
+				if err != nil {
+					continue
+				}
+				b, rErr := io.ReadAll(io.LimitReader(f, (32<<20)+1))
+				_ = f.Close()
+				if rErr != nil || int64(len(b)) > 32<<20 {
+					writeErr(w, 400, fmt.Errorf("文件 %s 读取失败或超过 32MB 限制", fh.Filename))
+					return
+				}
+				total += int64(len(b))
+				if total > 64<<20 {
+					writeErr(w, 400, fmt.Errorf("上传文件总大小超过 64MB 限制"))
+					return
+				}
+				rel := fh.Filename
+				if i < len(relPaths) && strings.TrimSpace(relPaths[i]) != "" {
+					rel = relPaths[i]
+				}
+				fileMap[rel] = b
+			}
+			sk, err := d.Collector.ImportFromFiles(r.Context(), folderName, fileMap)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, sk)
+		})
+		r.Get("/skills/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+			files, err := d.Collector.ListSkillFiles(r.Context(), chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 404, err)
+				return
+			}
+			writeJSON(w, 200, files)
+		})
+		r.Post("/skills/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseMultipartForm(64 << 20); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if r.MultipartForm == nil || len(r.MultipartForm.File["file"]) == 0 {
+				writeErr(w, 400, fmt.Errorf("请选择要上传的文件"))
+				return
+			}
+			skillID := chi.URLParam(r, "id")
+			fileHeaders := r.MultipartForm.File["file"]
+			relPaths := r.MultipartForm.Value["paths"]
+			dirPrefix := strings.Trim(strings.ReplaceAll(strings.TrimSpace(r.FormValue("dir")), "\\", "/"), "/")
+
+			for i, fh := range fileHeaders {
+				f, err := fh.Open()
+				if err != nil {
+					writeErr(w, 400, err)
+					return
+				}
+				b, rErr := io.ReadAll(io.LimitReader(f, (32<<20)+1))
+				_ = f.Close()
+				if rErr != nil || int64(len(b)) > 32<<20 {
+					writeErr(w, 400, fmt.Errorf("文件 %s 读取失败或超过 32MB 限制", fh.Filename))
+					return
+				}
+				rel := filepath.Base(fh.Filename)
+				if i < len(relPaths) && strings.TrimSpace(relPaths[i]) != "" {
+					rel = relPaths[i]
+				}
+				if dirPrefix != "" {
+					rel = dirPrefix + "/" + strings.TrimLeft(rel, "/")
+				}
+				if _, err := d.Collector.SaveSkillFile(r.Context(), skillID, rel, b); err != nil {
+					writeErr(w, 400, err)
+					return
+				}
+			}
+			files, err := d.Collector.ListSkillFiles(r.Context(), skillID)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, files)
+		})
+		r.Get("/skills/{id}/file", func(w http.ResponseWriter, r *http.Request) {
+			skillID := chi.URLParam(r, "id")
+			relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+			content, isBinary, size, err := d.Collector.ReadSkillFile(r.Context(), skillID, relPath)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{
+				"path":      relPath,
+				"content":   content,
+				"is_binary": isBinary,
+				"size":      size,
+			})
+		})
+		r.Put("/skills/{id}/file", func(w http.ResponseWriter, r *http.Request) {
+			skillID := chi.URLParam(r, "id")
+			var in struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			info, err := d.Collector.SaveSkillFile(r.Context(), skillID, in.Path, []byte(in.Content))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, info)
+		})
+		r.Delete("/skills/{id}/file", func(w http.ResponseWriter, r *http.Request) {
+			skillID := chi.URLParam(r, "id")
+			relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+			if err := d.Collector.DeleteSkillFile(r.Context(), skillID, relPath); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
 		})
 		r.Post("/skills/install-url", func(w http.ResponseWriter, r *http.Request) {
 			var in struct {
@@ -523,6 +661,23 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			writeJSON(w, 200, map[string]any{"ok": true})
+		})
+		r.Post("/skills/{id}/unbind", func(w http.ResponseWriter, r *http.Request) {
+			skillID := chi.URLParam(r, "id")
+			count, err := d.Store.UnbindSkillReferences(r.Context(), skillID)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			if d.Calendar != nil {
+				_ = d.Calendar.Reload(r.Context())
+			}
+			if d.Broadcast != nil {
+				d.Broadcast("skill.updated", map[string]string{"unbound": skillID})
+				d.Broadcast("schedule.updated", map[string]string{"unbound_skill": skillID})
+				d.Broadcast("report_group.updated", map[string]string{"unbound_skill": skillID})
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "unbound": count})
 		})
 
 		// Scheduled Tasks

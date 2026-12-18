@@ -34,6 +34,7 @@ export type NavTarget =
   | 'schedules'
   | 'collections'
   | 'vault'
+  | 'files'
   | 'skills'
   | 'outputs'
   | 'harness-studio'
@@ -60,6 +61,7 @@ interface AppState {
   inspectorOpen: boolean
   workspaceModalOpen: boolean
   selectedMemoryPath: string | null
+  selectedFilePath: string | null
   selectedOutputId: string | null
   spotlightOpen: boolean
   settingsOpen: boolean
@@ -104,6 +106,7 @@ interface AppState {
   addWorkspaceFolder: (bindCurrentSession?: boolean) => Promise<void>
   deleteChatGroup: (groupName: string) => Promise<void>
   openMemoryNote: (relPath: string) => void
+  openFileManager: (targetPath?: string | null) => void
   openOutput: (id: string) => void
   openReportGroupCreator: (collectionTaskID?: string | null) => void
   setSpotlightOpen: (open: boolean) => void
@@ -146,6 +149,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   inspectorOpen: false,
   workspaceModalOpen: false,
   selectedMemoryPath: null,
+  selectedFilePath: null,
   selectedOutputId: null,
   spotlightOpen: false,
   settingsOpen: false,
@@ -257,6 +261,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
   openMemoryNote: (relPath) => set({ activeNav: 'vault', selectedMemoryPath: relPath }),
+  openFileManager: (targetPath = null) => set({ activeNav: 'files', selectedFilePath: targetPath ?? null }),
   openOutput: (id) => set({ activeNav: 'outputs', selectedOutputId: id }),
   openReportGroupCreator: (collectionTaskID = null) =>
     set({ activeNav: 'outputs', selectedOutputId: null, preselectedCollectionForGroup: collectionTaskID }),
@@ -480,8 +485,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ reportGroups, skills })
   },
   refreshInteractions: async () => {
-    const pendingInteractions = await api.listInteractions().catch(() => get().pendingInteractions)
-    set({ pendingInteractions: Array.isArray(pendingInteractions) ? pendingInteractions : [] })
+    const prevIds = new Set(get().pendingInteractions.map((x) => x.id))
+    const fetched = await api.listInteractions().catch(() => get().pendingInteractions)
+    const next = Array.isArray(fetched) ? fetched : []
+    const state = get()
+    const hasNewOtherSession = next.some(
+      (x) => !prevIds.has(x.id) && !(state.activeNav === 'chat' && state.activeSessionID === x.session_id),
+    )
+    set({
+      pendingInteractions: next,
+      ...(hasNewOtherSession ? { minimizedInteraction: false } : {}),
+    })
   },
   refreshSkills: async () => {
     const [skills, runs] = await Promise.all([
@@ -507,6 +521,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const base = await getApiBase()
     const es = new EventSource(`${base}/api/v1/events`)
 
+    es.addEventListener('connected', () => {
+      void get().refreshInteractions()
+    })
     es.addEventListener('vault.updated', () => {
       void get().refreshVault()
     })
@@ -551,6 +568,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
     es.addEventListener('report_group.updated', () => {
       void get().refreshReportGroups()
+      void get().refreshInteractions()
     })
     es.addEventListener('chat_sessions.updated', () => {
       void get().refreshChatSessions()
@@ -633,6 +651,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
         }
       })
+      if ((ev.type === 'tool_start' && ev.tool === 'ask_user') || ev.type === 'done') {
+        void get().refreshInteractions()
+      }
       if (ev.type === 'done') {
         void Promise.all([
           get().refreshOutputs(),
@@ -670,7 +691,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       void get().refreshHarness()
     })
 
-    return () => es.close()
+    const pollTimer = window.setInterval(() => {
+      const st = get()
+      const hasActiveRun =
+        Object.values(st.liveSessions).some((ls) => ls.streaming) ||
+        st.reportGroups.some((g) => g.last_status === 'running' || g.last_status === 'waiting_input')
+      if (hasActiveRun) {
+        void st.refreshInteractions()
+      }
+    }, 3000)
+
+    return () => {
+      window.clearInterval(pollTimer)
+      es.close()
+    }
   },
 }))
 

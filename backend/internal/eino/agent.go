@@ -8,12 +8,15 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/cloudwego/eino/adk"
+	adkfs "github.com/cloudwego/eino/adk/filesystem"
 	"github.com/cloudwego/eino/adk/middlewares/filesystem"
 	"github.com/cloudwego/eino/adk/middlewares/skill"
 	"github.com/cloudwego/eino/components/tool"
@@ -76,6 +79,7 @@ type ChatOptions struct {
 	Images                    []ChatImageInput                                          `json:"images,omitempty"`
 	Attachments               []ChatAttachment                                          `json:"attachments,omitempty"`
 	ExtraInstruction          string                                                    `json:"-"`
+	MaxIterations             int                                                       `json:"-"`
 	AskUser                   func(ctx context.Context, req AskUserRequest) (string, error) `json:"-"`
 	OnTurnOutput              func(rec store.OutputRecord)                              `json:"-"`
 	SuppressGlobalOutputToast bool                                                      `json:"-"`
@@ -195,7 +199,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		msg := fmt.Sprintf("模型初始化失败：%v。请在设置中检查服务商地址与 API Key。", err)
 		emit(StreamEvent{Type: "delta", Content: msg})
 		_, _ = a.store.AppendChatMessage(ctx, sessionID, "assistant", msg, nil)
-		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, meta.ContextWindow, "error", startTime, time.Now(), 0, 0, 0, 0, "estimated", store.ContextBreakdown{}, nil, nil, err.Error(), emit)
+		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, 0, meta.ContextWindow, "error", startTime, time.Now(), 0, 0, 0, 0, "estimated", store.ContextBreakdown{}, nil, nil, err.Error(), emit)
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
@@ -213,7 +217,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		}
 		pTok := bd.System + bd.Tools + bd.Skills + bd.History + bd.ToolOutputs
 		cTok := estimateTokens(reply)
-		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, "local-vault-search", meta.ContextWindow, "ok", startTime, firstTok, pTok, cTok, 0, pTok+cTok, "estimated", bd, trace, nil, "", emit)
+		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, "local-vault-search", pTok+cTok, meta.ContextWindow, "ok", startTime, firstTok, pTok, cTok, 0, pTok+cTok, "estimated", bd, trace, nil, "", emit)
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
@@ -303,15 +307,21 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 			handlers = append(handlers, smw)
 		}
 	}
+	var shell adkfs.Shell
+	if perm != PermReadOnly {
+		shell = scopedFS
+	}
 	if fmw, err := filesystem.New(ctx, &filesystem.MiddlewareConfig{
 		Backend: scopedFS,
+		Shell:   shell,
 	}); err == nil {
 		handlers = append(handlers, fmw)
 	}
 
 	instruction := RenderBaseInstruction(opts.Mode)
-	// 运行上下文只补一行当前时间（用于“明天 10 点”等相对时间换算），其余目录/权限由工具在执行时自行处理。
-	instruction += "\n\n运行上下文：当前时间 " + time.Now().Format("2006-01-02 15:04") + "。"
+	// 运行上下文只补一行当前时间与系统/Python 命令，其余目录/权限由工具在执行时自行处理。
+	pyCmd := detectPythonCommand()
+	instruction += fmt.Sprintf("\n\n运行上下文：当前时间 %s，系统 %s，Python 命令 `%s`（调用脚本优先使用此命令）。", time.Now().Format("2006-01-02 15:04"), runtime.GOOS, pyCmd)
 
 	// 注入用户在设置里自定义的系统提示词（追加在内置核心提示词之后）。
 	if st, stErr := a.store.GetSettings(ctx, a.cfg); stErr == nil {
@@ -337,6 +347,10 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		compressState = st
 	}
 
+	maxIter := opts.MaxIterations
+	if maxIter <= 0 {
+		maxIter = 40
+	}
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "KairoAssistant",
 		Description: "Lightweight desktop assistant with Vault, Calendar, Skills, and Harness extension capabilities.",
@@ -349,7 +363,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 			},
 		},
 		Handlers:      handlers,
-		MaxIterations: 12,
+		MaxIterations: maxIter,
 	})
 	if err != nil {
 		return err
@@ -371,7 +385,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	activeToolStarts := map[string]time.Time{}
 
 	var firstTokenAt time.Time
-	var promptTokens, completionTokens, cachedTokens, totalTokens int
+	var promptTokens, completionTokens, cachedTokens, totalTokens, lastContextTokens int
 	var toolOutputTokens int
 	usageSource := "estimated"
 	runErrMsg := ""
@@ -386,6 +400,9 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 			completionTokens += u.CompletionTokens
 			cachedTokens += u.PromptTokenDetails.CachedTokens
 			totalTokens += u.TotalTokens
+			if u.PromptTokens > 0 {
+				lastContextTokens = u.PromptTokens + u.CompletionTokens
+			}
 			usageSource = "provider"
 		}
 	}
@@ -534,19 +551,30 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		History:     historyTokens,
 		ToolOutputs: toolOutputTokens,
 	}
+	bdSum := bd.System + bd.Tools + bd.Skills + bd.History + bd.ToolOutputs
 	if usageSource != "provider" {
-		promptTokens = bd.System + bd.Tools + bd.Skills + bd.History + bd.ToolOutputs
+		promptTokens = bdSum
 		completionTokens = estimateTokens(replyStr)
 		totalTokens = promptTokens + completionTokens
-	} else if totalTokens == 0 {
-		totalTokens = promptTokens + completionTokens
+		lastContextTokens = totalTokens
+	} else {
+		if totalTokens == 0 {
+			totalTokens = promptTokens + completionTokens
+		}
+		if lastContextTokens == 0 {
+			if bdSum > 0 {
+				lastContextTokens = bdSum + completionTokens
+			} else {
+				lastContextTokens = totalTokens
+			}
+		}
 	}
 
 	status := "ok"
 	if runErrMsg != "" {
 		status = "error"
 	}
-	a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, meta.ContextWindow, status, startTime, firstTokenAt, promptTokens, completionTokens, cachedTokens, totalTokens, usageSource, bd, trace, roundSources, runErrMsg, emit)
+	a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, lastContextTokens, meta.ContextWindow, status, startTime, firstTokenAt, promptTokens, completionTokens, cachedTokens, totalTokens, usageSource, bd, trace, roundSources, runErrMsg, emit)
 	emit(StreamEvent{Type: "done"})
 	return nil
 }
@@ -556,6 +584,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 	sessionID uuid.UUID,
 	roundIdx int,
 	modelName string,
+	contextUsed int,
 	contextWindow int,
 	status string,
 	startTime time.Time,
@@ -594,6 +623,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 		CompletionTokens: completionTokens,
 		CachedTokens:     cachedTokens,
 		TotalTokens:      totalTokens,
+		ContextUsed:      contextUsed,
 		ContextWindow:    contextWindow,
 		TTFTMs:           ttftMs,
 		DurationMs:       durMs,
@@ -746,7 +776,7 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		StartLine int    `json:"start_line,omitempty" jsonschema:"description=起始行号（1-based，默认 1）"`
 		Limit     int    `json:"limit,omitempty" jsonschema:"description=返回行数（默认 160，最大 400）"`
 	}
-	readDocTool, err := utils.InferTool("read_document", "按分页读取工作区或资料库中的 Markdown / Word(.docx) / Excel(.xlsx) / PPTX / CSV / PDF 文档，自动转换为结构化 Markdown", func(ctx context.Context, in readDocIn) (any, error) {
+	readDocTool, err := utils.InferTool("read_document", "按分页读取工作区或资料库中的 Markdown / Word(.docx) / Excel(.xlsx / .xls) / PPTX / CSV / TSV / PDF 文档，自动转换为结构化 Markdown", func(ctx context.Context, in readDocIn) (any, error) {
 		var absPath, title string
 		if uid, parseErr := uuid.Parse(strings.TrimSpace(in.PathOrID)); parseErr == nil {
 			doc, err := a.store.GetDocumentByID(ctx, uid)
@@ -1109,7 +1139,7 @@ func RenderBaseInstruction(mode string) string {
 
 原则：
 1. 查资料/找文件 → search_vault（知识库）、read_document；基于真实结果回答并标出处，不编造。
-2. 提到 Skill、技能、流程、模板或例行报表 → 先用 skill 工具查看状态并按说明执行。
+2. 提到 Skill、技能、流程、模板或例行报表 → 先用 skill 工具查看状态并按说明执行；若技能目录（skills/<id>/）附带 Python 脚本（.py）或参考文件，请查看并用 execute 工具执行。
 3. 生成或修改文档/报表 → write_output_file 写入产出目录并登记产物；读取表格用 read_document 分段读；不破坏原资料。
 4. 要求记住、长期偏好、身份或关键事实 → save_memory；日程、提醒、周期任务 → calendar_manage。
 5. 新增功能模块或技能 → propose_harness_plugin / create_or_update_skill，等待用户审批。
@@ -1238,4 +1268,13 @@ func parseToolArtifact(toolName, rawJSON string) (kind, id, name string) {
 	default:
 		return "", "", ""
 	}
+}
+
+func detectPythonCommand() string {
+	for _, cmd := range []string{"python3", "python"} {
+		if _, err := exec.LookPath(cmd); err == nil {
+			return cmd
+		}
+	}
+	return "python3"
 }

@@ -3,7 +3,6 @@ package vault
 import (
 	"archive/zip"
 	"bytes"
-	"encoding/csv"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -25,21 +24,12 @@ func ToMarkdown(absPath string) (string, error) {
 	case ".json":
 		b, err := os.ReadFile(absPath)
 		return "```json\n" + string(b) + "\n```", err
-	case ".csv":
-		f, err := os.Open(absPath)
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		r := csv.NewReader(f)
-		r.FieldsPerRecord = -1
-		rows, err := r.ReadAll()
-		if err != nil {
-			return "", err
-		}
-		return rowsToMarkdownTable(rows), nil
+	case ".csv", ".tsv":
+		return csvToMarkdown(absPath)
 	case ".xlsx":
 		return xlsxToMarkdown(absPath)
+	case ".xls":
+		return xlsToMarkdown(absPath)
 	case ".docx":
 		return docxToMarkdown(absPath)
 	case ".pptx":
@@ -108,46 +98,11 @@ func readZipFiles(path string, match func(name string) bool) (map[string][]byte,
 // ---------- XLSX ----------
 
 func xlsxToMarkdown(path string) (string, error) {
-	files, err := readZipFiles(path, func(n string) bool {
-		return n == "xl/sharedStrings.xml" || n == "xl/workbook.xml" ||
-			(strings.HasPrefix(n, "xl/worksheets/sheet") && strings.HasSuffix(n, ".xml"))
-	})
+	sheets, err := readXLSXSheets(path)
 	if err != nil {
 		return "", err
 	}
-	shared := parseXLSXSharedStrings(files["xl/sharedStrings.xml"])
-
-	var wb struct {
-		Sheets []struct {
-			Name string `xml:"name,attr"`
-		} `xml:"sheets>sheet"`
-	}
-	_ = xml.Unmarshal(files["xl/workbook.xml"], &wb)
-
-	var names []string
-	for n := range files {
-		if strings.HasPrefix(n, "xl/worksheets/sheet") {
-			names = append(names, n)
-		}
-	}
-	sort.Slice(names, func(i, j int) bool { return sheetNum(names[i]) < sheetNum(names[j]) })
-
-	var out strings.Builder
-	for i, n := range names {
-		title := fmt.Sprintf("Sheet%d", i+1)
-		if i < len(wb.Sheets) && wb.Sheets[i].Name != "" {
-			title = wb.Sheets[i].Name
-		}
-		rows := parseXLSXRows(files[n], shared)
-		out.WriteString("## " + title + "\n\n")
-		if len(rows) == 0 {
-			out.WriteString("_（空工作表）_\n\n")
-			continue
-		}
-		out.WriteString(rowsToMarkdownTable(rows))
-		out.WriteString("\n")
-	}
-	return strings.TrimSpace(out.String()), nil
+	return formatSheetsMarkdown(sheets), nil
 }
 
 func sheetNum(name string) int {

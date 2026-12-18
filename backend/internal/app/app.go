@@ -199,10 +199,32 @@ func (a *App) Stop(ctx context.Context) error {
 	return nil
 }
 
+func isDroppableLiveChunk(eventType string, payload any) bool {
+	if eventType != "session.live" {
+		return false
+	}
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch ev := m["event"].(type) {
+	case eino.StreamEvent:
+		return ev.Type == "delta" || ev.Type == "thinking"
+	case *eino.StreamEvent:
+		return ev != nil && (ev.Type == "delta" || ev.Type == "thinking")
+	default:
+		return false
+	}
+}
+
 func (a *App) Broadcast(eventType string, payload any) {
 	msg := api.SSEEventItem{Event: eventType, Data: payload}
+	droppable := isDroppableLiveChunk(eventType, payload)
 	a.mu.RLock()
 	for ch := range a.subs {
+		if droppable && len(ch) >= 448 {
+			continue
+		}
 		select {
 		case ch <- msg:
 		default:
@@ -212,7 +234,7 @@ func (a *App) Broadcast(eventType string, payload any) {
 }
 
 func (a *App) Subscribe() (<-chan api.SSEEventItem, func()) {
-	ch := make(chan api.SSEEventItem, 32)
+	ch := make(chan api.SSEEventItem, 512)
 	a.mu.Lock()
 	a.subs[ch] = struct{}{}
 	a.mu.Unlock()

@@ -77,11 +77,11 @@ trigger:
 enabled: true
 slots:
   - key: sales_sheet
-    label: 销售明细表 (.xlsx / .csv)
+    label: 销售明细表 (.xlsx / .xls / .csv)
     required: true
     source: file
     match:
-      ext: [".xlsx", ".csv"]
+      ext: [".xlsx", ".xls", ".csv"]
       name_contains: ["销售", "sales", "周报"]
   - key: ops_notes
     label: 运营周记 (.md / .docx / .txt)

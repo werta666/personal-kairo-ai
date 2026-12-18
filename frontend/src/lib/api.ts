@@ -370,6 +370,11 @@ export interface SkillBatch {
   updated_at: string
 }
 
+export interface SkillFileInfo {
+  path: string
+  size: number
+}
+
 export interface SkillStatusView {
   skill: Skill
   active_batch: SkillBatch
@@ -380,6 +385,7 @@ export interface SkillStatusView {
   references?: SkillRefItem[]
   scheduled_ref_count?: number
   report_group_ref_count?: number
+  files?: SkillFileInfo[]
 }
 
 export interface WorkflowRun {
@@ -496,6 +502,7 @@ export interface ChatTelemetry {
   completion_tokens: number
   cached_tokens: number
   total_tokens: number
+  context_used?: number
   context_window: number
   ttft_ms: number
   duration_ms: number
@@ -681,9 +688,40 @@ export const api = {
     fd.append('file', file)
     return req<Skill>('/skills/import-file', { method: 'POST', body: fd })
   },
+  importSkillFiles: async (files: File[], paths: string[], folderName = '') => {
+    const fd = new FormData()
+    files.forEach((f, i) => {
+      fd.append('file', f)
+      fd.append('paths', paths[i] || f.name)
+    })
+    if (folderName) fd.append('folder_name', folderName)
+    return req<Skill>('/skills/import-files', { method: 'POST', body: fd })
+  },
+  listSkillFiles: (skillID: string) => req<SkillFileInfo[]>(`/skills/${skillID}/files`),
+  uploadSkillFiles: async (skillID: string, files: File[], paths?: string[], dir?: string) => {
+    const fd = new FormData()
+    if (dir) fd.append('dir', dir)
+    files.forEach((f, i) => {
+      fd.append('file', f)
+      fd.append('paths', paths?.[i] || f.name)
+    })
+    return req<SkillFileInfo[]>(`/skills/${skillID}/files`, { method: 'POST', body: fd })
+  },
+  readSkillFile: (skillID: string, path: string) =>
+    req<{ path: string; content: string; is_binary: boolean; size: number }>(
+      `/skills/${skillID}/file?path=${encodeURIComponent(path)}`,
+    ),
+  saveSkillFile: (skillID: string, path: string, content: string) =>
+    req<SkillFileInfo>(`/skills/${skillID}/file`, {
+      method: 'PUT',
+      body: JSON.stringify({ path, content }),
+    }),
+  deleteSkillFile: (skillID: string, path: string) =>
+    req<{ ok: boolean }>(`/skills/${skillID}/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
   installSkillFromURL: (url: string) =>
     req<Skill>('/skills/install-url', { method: 'POST', body: JSON.stringify({ url }) }),
   deleteSkill: (id: string) => req<{ ok: boolean }>(`/skills/${id}`, { method: 'DELETE' }),
+  unbindSkill: (id: string) => req<{ ok: boolean; unbound: number }>(`/skills/${id}/unbind`, { method: 'POST' }),
   assignSlotDoc: (skillID: string, slotKey: string, docID: string) =>
     req<SkillStatusView>(`/skills/${skillID}/slots/${slotKey}`, { method: 'POST', body: JSON.stringify({ doc_id: docID }) }),
   runSkill: (skillID: string) => req<WorkflowRun>(`/skills/${skillID}/run`, { method: 'POST' }),
@@ -849,6 +887,33 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ workspace_id, path, content }),
     }),
+  wsDownloadUrl: async (workspaceID = '', path: string, inline = false) => {
+    const base = await getApiBase()
+    return `${base}/api/v1/workspace-tools/download?workspace_id=${encodeURIComponent(workspaceID)}&path=${encodeURIComponent(path)}${inline ? '&inline=1' : ''}`
+  },
+  wsUploadFiles: async (workspaceID: string, dir: string, files: File[], paths?: string[]) => {
+    const fd = new FormData()
+    fd.append('workspace_id', workspaceID)
+    if (dir) fd.append('dir', dir)
+    files.forEach((f, i) => {
+      fd.append('file', f)
+      fd.append('paths', paths?.[i] || f.name)
+    })
+    return req<{ ok: boolean; count: number; files: string[] }>('/workspace-tools/upload', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  wsMkdir: (workspace_id: string, parent: string, name: string) =>
+    req<{ ok: boolean; path: string; rel_path: string }>('/workspace-tools/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_id, parent, name }),
+    }),
+  wsDeleteFile: (workspaceID = '', path: string) =>
+    req<{ ok: boolean }>(
+      `/workspace-tools/file?workspace_id=${encodeURIComponent(workspaceID)}&path=${encodeURIComponent(path)}`,
+      { method: 'DELETE' },
+    ),
   termExec: (workspace_id: string, cwd: string, command: string) =>
     req<{ cwd: string; exit_code: number; stdout: string; stderr: string; duration_ms?: number }>(
       '/workspace-tools/terminal/exec',

@@ -12,6 +12,7 @@ import { CalendarView } from './features/calendar/CalendarView'
 import { SchedulesView } from './features/schedules/SchedulesView'
 import { CollectionsView } from './features/collections/CollectionsView'
 import { VaultView } from './features/vault/VaultView'
+import { FilesView } from './features/files/FilesView'
 import { SkillsView } from './features/skills/SkillsView'
 import { OutputsView } from './features/outputs/OutputsView'
 import { HarnessStudioView } from './features/harness/HarnessStudioView'
@@ -81,7 +82,7 @@ export function App() {
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <Sidebar />
-        <main className={`${sidebarCollapsed ? 'mx-2' : 'mr-2'} mb-2 flex-1 overflow-y-auto rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]`}>
+        <main className={`${sidebarCollapsed ? 'mx-2' : 'mr-2'} mb-2 flex-1 ${activeNav === 'chat' || activeNav === 'files' || activeNav === 'outputs' ? 'overflow-hidden' : 'overflow-y-auto'} rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]`}>
           {!backendReady && backendError ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
               <div className="text-[16px] font-semibold">内置数据引擎启动失败</div>
@@ -97,6 +98,7 @@ export function App() {
               {activeNav === 'schedules' && <SchedulesView />}
               {activeNav === 'collections' && <CollectionsView />}
               {activeNav === 'vault' && <VaultView />}
+              {activeNav === 'files' && <FilesView />}
               {activeNav === 'skills' && <SkillsView />}
               {activeNav === 'outputs' && <OutputsView />}
               {activeNav === 'harness-studio' && <HarnessStudioView />}

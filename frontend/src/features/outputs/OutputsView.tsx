@@ -36,6 +36,7 @@ import {
 } from '../../lib/api'
 import { describeRecurrence } from '../../lib/recurrence'
 import { RecurrencePicker } from '../../components/RecurrencePicker'
+import { SpreadsheetViewer } from '../../components/SpreadsheetViewer'
 import { useAppStore } from '../../store/useAppStore'
 
 function outputIcon(out: OutputRecord) {
@@ -83,6 +84,7 @@ export function OutputsView() {
     selectedOutputId,
     preselectedCollectionForGroup,
     openMemoryNote,
+    openFileManager,
     setActiveSessionID,
     openInteractionModal,
     refreshReportGroups,
@@ -101,6 +103,7 @@ export function OutputsView() {
   const [viewMode, setViewMode] = useState<'html' | 'md'>('html')
   const [loading, setLoading] = useState(false)
   const [markdown, setMarkdown] = useState('')
+  const [hasMarkdown, setHasMarkdown] = useState(false)
   const [html, setHtml] = useState('')
   const [sources, setSources] = useState<DocumentItem[]>([])
 
@@ -161,6 +164,7 @@ export function OutputsView() {
     try {
       const res = await api.getOutputContent(out.id)
       setMarkdown(res.markdown || res.content || '')
+      setHasMarkdown(Boolean(res.markdown))
       setHtml(res.html || '')
       setSources(res.sources || [])
       setViewMode(res.html ? 'html' : 'md')
@@ -187,6 +191,7 @@ export function OutputsView() {
       } else {
         setActive(null)
         setMarkdown('')
+        setHasMarkdown(false)
         setHtml('')
         setSources([])
       }
@@ -207,7 +212,7 @@ export function OutputsView() {
     if (!active) return
     const bridge = getWailsBridge()
     if (!bridge?.RevealOutputFolder) {
-      pushToast({ title: '仅桌面端支持打开文件夹', body: active.rel_path, kind: 'warning' })
+      openFileManager(active.rel_path)
       return
     }
     try {
@@ -302,6 +307,7 @@ export function OutputsView() {
         } else {
           setActive(null)
           setMarkdown('')
+          setHasMarkdown(false)
           setHtml('')
           setSources([])
         }
@@ -411,7 +417,7 @@ export function OutputsView() {
     filteredDocs.length > 0 && filteredDocs.every((d) => selectedDocIdSet.has(d.id))
 
   const fmt = (active?.format || 'md').toLowerCase()
-  const isPlain = ['txt', 'log', 'csv', 'json', 'yaml', 'yml'].includes(fmt)
+  const isPlain = !hasMarkdown && ['txt', 'log', 'csv', 'json', 'yaml', 'yml'].includes(fmt)
   const Icon = active ? outputIcon(active) : FileOutput
 
   return (
@@ -1243,6 +1249,8 @@ export function OutputsView() {
                         srcDoc={html}
                         className="h-full w-full rounded-xl border border-[var(--border-hairline)] bg-white"
                       />
+                    ) : ['xlsx', 'xls', 'csv', 'tsv'].includes(fmt) && markdown ? (
+                      <SpreadsheetViewer content={markdown} ext={fmt} />
                     ) : isPlain ? (
                       <div className="mx-auto h-full max-w-[760px] overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
                         <pre className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--text-primary)]">
@@ -1250,7 +1258,7 @@ export function OutputsView() {
                         </pre>
                       </div>
                     ) : (
-                      <div className="mx-auto h-full max-w-[760px] overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6">
+                      <div className="mx-auto h-full max-w-[1040px] overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6">
                         <div className="markdown-body">
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown || '（空文件）'}</ReactMarkdown>
                         </div>

@@ -1287,7 +1287,9 @@ function DiffViewer({ diff }: { diff: string }) {
 }
 
 function FileBadge({ ext }: { ext: string }) {
-  if (ext === 'xlsx' || ext === 'csv') return <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+  if (ext === 'xlsx' || ext === 'xls' || ext === 'csv' || ext === 'tsv') {
+    return <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+  }
   if (['ts', 'tsx', 'js', 'jsx', 'go', 'py', 'json', 'sh', 'bat', 'yaml', 'yml'].includes(ext)) {
     return <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
   }

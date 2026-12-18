@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -88,15 +91,22 @@ func (d Deps) resolveWorkspaceRoots(ctx context.Context, wsID string) (primary s
 	if wsID == "" {
 		wsID = "default"
 	}
+	// Default workspace must use WorkspaceDir as primary so relative subdirs
+	// ("skills", "outputs", "library", "memory", "inbox") resolve from workspace root.
+	if wsID == "default" {
+		add(d.Config.WorkspaceDir)
+	}
 	if d.Store != nil {
 		if ws, err := d.Store.GetWorkspace(ctx, wsID); err == nil && ws != nil {
-			// Prioritize user-customized directories first (e.g. custom output_dir or custom read_dirs)
-			if outAbs := norm(ws.OutputDir); outAbs != "" && !isBuiltin(outAbs) {
-				add(outAbs)
-			}
-			for _, rd := range ws.ReadDirs {
-				if abs := norm(rd); abs != "" && !isBuiltin(abs) {
-					add(abs)
+			if wsID != "default" {
+				// Prioritize user-customized directories first (e.g. custom output_dir or custom read_dirs)
+				if outAbs := norm(ws.OutputDir); outAbs != "" && !isBuiltin(outAbs) {
+					add(outAbs)
+				}
+				for _, rd := range ws.ReadDirs {
+					if abs := norm(rd); abs != "" && !isBuiltin(abs) {
+						add(abs)
+					}
 				}
 			}
 			for _, rd := range ws.ReadDirs {
@@ -188,13 +198,26 @@ func (d Deps) registerWorkspaceToolsRoutes(r chi.Router) {
 		}
 		items, err := os.ReadDir(target)
 		if err != nil {
+			if os.IsNotExist(err) && d.Config.WorkspaceDir != "" {
+				if relWS, rErr := filepath.Rel(d.Config.WorkspaceDir, target); rErr == nil {
+					switch strings.ToLower(filepath.ToSlash(relWS)) {
+					case "library", "memory", "outputs", "skills", "inbox", "harness":
+						writeJSON(w, 200, map[string]any{
+							"root":    filepath.ToSlash(primary),
+							"path":    filepath.ToSlash(target),
+							"entries": []wsTreeEntry{},
+						})
+						return
+					}
+				}
+			}
 			writeErr(w, 400, err)
 			return
 		}
 		entries := make([]wsTreeEntry, 0, len(items))
 		for _, it := range items {
 			name := it.Name()
-			if name == ".git" || name == "node_modules" {
+			if name == ".git" || name == "node_modules" || name == ".DS_Store" || name == "__pycache__" {
 				continue
 			}
 			full := filepath.Join(target, name)
@@ -257,10 +280,27 @@ func (d Deps) registerWorkspaceToolsRoutes(r chi.Router) {
 		var readOnlyPreview bool
 
 		switch ext {
-		case "docx", "xlsx", "pptx":
+		case "docx", "xlsx", "xls", "pptx":
 			readOnlyPreview = true
 			if md, err := vault.ToMarkdown(target); err == nil && strings.TrimSpace(md) != "" {
 				content = md
+			}
+		case "csv", "tsv":
+			const maxBytes = 512 * 1024
+			raw, err := os.ReadFile(target)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			if len(raw) > maxBytes {
+				raw = raw[:maxBytes]
+				truncated = true
+			}
+			if bytes.IndexByte(raw, 0) < 0 && utf8.Valid(raw) {
+				content = string(raw)
+			} else {
+				content = vault.DecodeTextBytes(raw)
+				readOnlyPreview = true
 			}
 		case "pdf":
 			readOnlyPreview = true
@@ -288,8 +328,8 @@ func (d Deps) registerWorkspaceToolsRoutes(r chi.Router) {
 				content = string(raw)
 			}
 		}
-		if len([]rune(content)) > 200000 {
-			content = string([]rune(content)[:200000])
+		if len([]rune(content)) > 400000 {
+			content = string([]rune(content)[:400000])
 			truncated = true
 		}
 
@@ -359,6 +399,221 @@ func (d Deps) registerWorkspaceToolsRoutes(r chi.Router) {
 			"size":     len(data),
 			"mod_time": modTime,
 		})
+	})
+
+	r.Get("/workspace-tools/download", func(w http.ResponseWriter, r *http.Request) {
+		wsID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+		reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+		if reqPath == "" {
+			writeErr(w, 400, fmt.Errorf("path required"))
+			return
+		}
+		primary, allowed := d.resolveWorkspaceRoots(r.Context(), wsID)
+		target := reqPath
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(primary, filepath.FromSlash(reqPath))
+		}
+		target = filepath.Clean(target)
+		if !isPathInAnyRoot(target, allowed) {
+			writeErr(w, 403, fmt.Errorf("path outside workspace roots"))
+			return
+		}
+		info, err := os.Stat(target)
+		if err != nil || info.IsDir() {
+			writeErr(w, 404, fmt.Errorf("file not found"))
+			return
+		}
+		if r.URL.Query().Get("inline") != "1" {
+			base := filepath.Base(target)
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(base)))
+		}
+		http.ServeFile(w, r, target)
+	})
+
+	r.Post("/workspace-tools/upload", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if r.MultipartForm == nil || len(r.MultipartForm.File["file"]) == 0 {
+			writeErr(w, 400, fmt.Errorf("未收到任何上传文件"))
+			return
+		}
+		wsID := strings.TrimSpace(r.FormValue("workspace_id"))
+		reqDir := strings.TrimSpace(r.FormValue("dir"))
+		primary, allowed := d.resolveWorkspaceRoots(r.Context(), wsID)
+		baseDir := primary
+		if reqDir != "" {
+			if !filepath.IsAbs(reqDir) {
+				baseDir = filepath.Join(primary, filepath.FromSlash(reqDir))
+			} else {
+				baseDir = reqDir
+			}
+		}
+		baseDir = filepath.Clean(baseDir)
+		if !isPathInAnyRoot(baseDir, allowed) {
+			writeErr(w, 403, fmt.Errorf("upload dir outside workspace roots"))
+			return
+		}
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+
+		fileHeaders := r.MultipartForm.File["file"]
+		relPaths := r.MultipartForm.Value["paths"]
+		var saved []string
+		var total int64
+		for i, fh := range fileHeaders {
+			rel := fh.Filename
+			if i < len(relPaths) && strings.TrimSpace(relPaths[i]) != "" {
+				rel = relPaths[i]
+			}
+			rel = strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/"), "/")
+			cleaned := path.Clean(rel)
+			if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+				writeErr(w, 400, fmt.Errorf("非法文件名: %s", rel))
+				return
+			}
+			dest := filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(cleaned)))
+			if !isPathInAnyRoot(dest, []string{baseDir}) {
+				writeErr(w, 403, fmt.Errorf("path escapes target dir: %s", rel))
+				return
+			}
+			f, err := fh.Open()
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			b, rErr := io.ReadAll(io.LimitReader(f, (32<<20)+1))
+			_ = f.Close()
+			if rErr != nil || int64(len(b)) > 32<<20 {
+				writeErr(w, 400, fmt.Errorf("文件 %s 读取失败或超过 32MB 限制", fh.Filename))
+				return
+			}
+			total += int64(len(b))
+			if total > 64<<20 {
+				writeErr(w, 400, fmt.Errorf("上传总大小超过 64MB 限制"))
+				return
+			}
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			if err := os.WriteFile(dest, b, 0o644); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			if d.Vault != nil && d.Config.WorkspaceDir != "" {
+				if relWS, rErr := filepath.Rel(d.Config.WorkspaceDir, dest); rErr == nil {
+					sl := filepath.ToSlash(relWS)
+					if strings.HasPrefix(sl, "library/") || strings.HasPrefix(sl, "memory/") || strings.HasPrefix(sl, "inbox/") {
+						_, _ = d.Vault.IndexFile(r.Context(), dest, true)
+					}
+				}
+			}
+			saved = append(saved, filepath.ToSlash(dest))
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "count": len(saved), "files": saved})
+	})
+
+	r.Post("/workspace-tools/mkdir", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			WorkspaceID string `json:"workspace_id"`
+			Parent      string `json:"parent"`
+			Name        string `json:"name"`
+			Path        string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		primary, allowed := d.resolveWorkspaceRoots(r.Context(), in.WorkspaceID)
+		var target string
+		if strings.TrimSpace(in.Path) != "" {
+			reqPath := strings.TrimSpace(in.Path)
+			if !filepath.IsAbs(reqPath) {
+				target = filepath.Join(primary, filepath.FromSlash(reqPath))
+			} else {
+				target = reqPath
+			}
+		} else {
+			name := strings.TrimSpace(strings.ReplaceAll(in.Name, "\\", "/"))
+			if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
+				writeErr(w, 400, fmt.Errorf("文件夹名称不合法"))
+				return
+			}
+			parent := strings.TrimSpace(in.Parent)
+			parentDir := primary
+			if parent != "" {
+				if !filepath.IsAbs(parent) {
+					parentDir = filepath.Join(primary, filepath.FromSlash(parent))
+				} else {
+					parentDir = parent
+				}
+			}
+			target = filepath.Join(parentDir, filepath.FromSlash(strings.TrimLeft(name, "/")))
+		}
+		target = filepath.Clean(target)
+		if !isPathInAnyRoot(target, allowed) {
+			writeErr(w, 403, fmt.Errorf("path outside workspace roots"))
+			return
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		rel, _ := filepath.Rel(primary, target)
+		writeJSON(w, 200, map[string]any{
+			"ok":       true,
+			"path":     filepath.ToSlash(target),
+			"rel_path": filepath.ToSlash(rel),
+		})
+	})
+
+	r.Delete("/workspace-tools/file", func(w http.ResponseWriter, r *http.Request) {
+		wsID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+		reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+		if reqPath == "" {
+			writeErr(w, 400, fmt.Errorf("path required"))
+			return
+		}
+		primary, allowed := d.resolveWorkspaceRoots(r.Context(), wsID)
+		target := reqPath
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(primary, filepath.FromSlash(reqPath))
+		}
+		target = filepath.Clean(target)
+		if !isPathInAnyRoot(target, allowed) {
+			writeErr(w, 403, fmt.Errorf("path outside workspace roots"))
+			return
+		}
+		for _, root := range allowed {
+			if filepath.Clean(root) == target {
+				writeErr(w, 403, fmt.Errorf("不能删除工作区根目录"))
+				return
+			}
+		}
+		if rel, err := filepath.Rel(primary, target); err == nil {
+			switch strings.ToLower(filepath.ToSlash(rel)) {
+			case ".", "library", "memory", "outputs", "skills", "inbox", "harness":
+				writeErr(w, 403, fmt.Errorf("不能删除系统保留目录 %s", rel))
+				return
+			}
+		}
+		if err := os.RemoveAll(target); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		if d.Store != nil && d.Config.WorkspaceDir != "" {
+			if relWS, err := filepath.Rel(d.Config.WorkspaceDir, target); err == nil {
+				sl := filepath.ToSlash(relWS)
+				if strings.HasPrefix(sl, "library/") || strings.HasPrefix(sl, "memory/") || strings.HasPrefix(sl, "inbox/") {
+					_ = d.Store.DeleteDocumentByPath(r.Context(), sl)
+				}
+			}
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
 	r.Post("/workspace-tools/terminal/exec", func(w http.ResponseWriter, r *http.Request) {

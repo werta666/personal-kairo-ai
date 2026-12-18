@@ -18,7 +18,10 @@ export function InteractionModal() {
     pushToast,
   } = useAppStore()
 
-  const item = pendingInteractions[0]
+  const visibleInteractions = pendingInteractions.filter(
+    (p) => !(activeNav === 'chat' && activeSessionID === p.session_id),
+  )
+  const item = visibleInteractions[0]
   const [selectedOption, setSelectedOption] = useState('')
   const [customText, setCustomText] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -30,10 +33,6 @@ export function InteractionModal() {
 
   if (!item) return null
 
-  // If the user is already inside that exact chat session, the inline interaction card handles it.
-  const viewingSameSession = activeNav === 'chat' && activeSessionID === item.session_id
-  if (viewingSameSession) return null
-
   if (minimizedInteraction) {
     return (
       <button
@@ -42,7 +41,7 @@ export function InteractionModal() {
         className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500 px-4 py-2 text-[12.5px] font-medium text-white shadow-[var(--shadow-float)] transition hover:opacity-95"
       >
         <Sparkles className="h-4 w-4 animate-pulse" />
-        AI 提问待确认 ({pendingInteractions.length}) · 点击处理
+        AI 提问待确认 ({visibleInteractions.length}) · 点击处理
       </button>
     )
   }

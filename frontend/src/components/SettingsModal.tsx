@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   X,
   FolderOpen,
@@ -21,6 +21,7 @@ import {
   ChevronUp,
 } from 'lucide-react'
 import { api, getWailsBridge, type LLMModelConfig, type LLMProvider } from '../lib/api'
+import { formatTokenInput, parseTokenCount } from '../lib/tokenUnits'
 import { useAppStore } from '../store/useAppStore'
 import { ReasoningSlider } from './ReasoningSlider'
 
@@ -35,7 +36,13 @@ const ADAPTER_OPTIONS = [
   { value: 'ollama', label: 'Ollama 本地模型' },
 ]
 
-const MAX_TOKEN_PRESETS = [4096, 8192, 16384, 32768]
+const MAX_TOKEN_PRESETS = [
+  { label: '4K', val: 4096 },
+  { label: '8K', val: 8192 },
+  { label: '16K', val: 16384 },
+  { label: '32K', val: 32768 },
+  { label: '64K', val: 65536 },
+]
 const CTX_WINDOW_PRESETS = [
   { label: '64K', val: 64000 },
   { label: '128K', val: 128000 },
@@ -43,6 +50,81 @@ const CTX_WINDOW_PRESETS = [
   { label: '512K', val: 512000 },
   { label: '1M', val: 1000000 },
 ]
+
+function TokenLimitField({
+  label,
+  value,
+  presets,
+  placeholder,
+  onChange,
+}: {
+  label: string
+  value: number
+  presets: { label: string; val: number }[]
+  placeholder: string
+  onChange: (val: number) => void
+}) {
+  const [isCustom, setIsCustom] = useState(() => !presets.some((p) => p.val === value))
+  const [customText, setCustomText] = useState(() => formatTokenInput(value))
+
+  useEffect(() => {
+    if (parseTokenCount(customText) !== value) {
+      setCustomText(formatTokenInput(value))
+      if (!isCustom) {
+        setIsCustom(!presets.some((p) => p.val === value))
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value])
+
+  const parsed = parseTokenCount(customText)
+
+  return (
+    <div>
+      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">{label}</label>
+      <select
+        value={isCustom ? '__custom__' : String(value)}
+        onChange={(e) => {
+          if (e.target.value === '__custom__') {
+            setIsCustom(true)
+            setCustomText(formatTokenInput(value))
+            return
+          }
+          setIsCustom(false)
+          onChange(Number(e.target.value))
+        }}
+        className="apple-input w-full px-3 py-1.5 text-[12px] tabular-nums"
+      >
+        {presets.map((p) => (
+          <option key={p.val} value={String(p.val)}>
+            {p.label} ({p.val.toLocaleString()})
+          </option>
+        ))}
+        <option value="__custom__">自定义...</option>
+      </select>
+      {isCustom && (
+        <>
+          <input
+            value={customText}
+            onChange={(e) => {
+              const nextText = e.target.value
+              setCustomText(nextText)
+              const nextVal = parseTokenCount(nextText)
+              if (nextVal !== null) {
+                onChange(nextVal)
+              }
+            }}
+            placeholder={placeholder}
+            className="apple-input mt-1.5 w-full px-3 py-1.5 font-mono text-[12px]"
+          />
+          <div className={`mt-1 text-[10.5px] tabular-nums ${parsed !== null ? 'text-[var(--text-secondary)]' : 'text-amber-500'}`}>
+            {parsed !== null ? `= ${parsed.toLocaleString()} tokens` : '请输入有效数值，支持单位如 65536、384K、1M'}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
 
 export function SettingsModal() {
   const {
@@ -58,6 +140,7 @@ export function SettingsModal() {
     selectActiveModel,
     setTheme,
     setActiveNav,
+    openFileManager,
     setWorkspaceModalOpen,
     pushToast,
   } = useAppStore()
@@ -71,6 +154,8 @@ export function SettingsModal() {
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null)
   const [manualModelID, setManualModelID] = useState('')
   const [saving, setSaving] = useState(false)
+  const wasOpenRef = useRef(false)
+  const backdropMouseDownRef = useRef(false)
 
   const [themeVal, setThemeVal] = useState('dark')
   const [autoPropose, setAutoPropose] = useState(true)
@@ -87,7 +172,12 @@ export function SettingsModal() {
   }, [systemDraft])
 
   useEffect(() => {
-    if (!settingsOpen) return
+    if (!settingsOpen) {
+      wasOpenRef.current = false
+      return
+    }
+    if (wasOpenRef.current) return
+    wasOpenRef.current = true
     setThemeVal(settings?.theme || 'dark')
     setAutoPropose(settings?.harness_auto_propose ?? true)
     const initialID = activeProviderID || providers[0]?.id || 'custom-gateway'
@@ -96,6 +186,14 @@ export function SettingsModal() {
     setDraft(found ? structuredClone(found) : null)
     setTestResult(null)
   }, [settingsOpen, providers, activeProviderID, settings])
+
+  useEffect(() => {
+    if (!settingsOpen || draft || providers.length === 0) return
+    const initialID = activeProviderID || providers[0]?.id || 'custom-gateway'
+    setSelectedProvID(initialID)
+    const found = providers.find((p) => p.id === initialID) || providers[0] || null
+    setDraft(found ? structuredClone(found) : null)
+  }, [settingsOpen, draft, providers, activeProviderID])
 
   // 打开设置时拉取内置核心提示词与当前自定义提示词
   useEffect(() => {
@@ -145,17 +243,30 @@ export function SettingsModal() {
     setFetching(true)
     setTestResult(null)
     try {
-      const res = await api.fetchProviderModels(draft.adapter, draft.base_url, draft.api_key)
+      const res = await api.fetchProviderModels(draft.adapter, draft.base_url.trim(), draft.api_key.trim())
+      const fetched = Array.isArray(res?.models) ? res.models : []
       const existingMap = new Map(draft.models.map((m) => [m.id, m]))
-      const merged = res.models.map((m) => existingMap.get(m.id) || m)
+      const merged = fetched.map((m) => existingMap.get(m.id) || m)
       for (const old of draft.models) {
         if (!merged.some((m) => m.id === old.id)) merged.push(old)
       }
-      const next = { ...draft, models: merged }
+      const safeName = draft.name.trim() || '新第三方服务商'
+      const next: LLMProvider = { ...draft, name: safeName, models: merged }
       setDraft(next)
-      await api.saveProvider(next)
-      await refreshProviders()
-      pushToast({ title: '模型列表已更新', body: `共获取 ${res.models.length} 个可用模型`, kind: 'success' })
+      setSelectedProvID(next.id)
+      try {
+        const saved = await api.saveProvider(next)
+        setDraft(structuredClone(saved))
+        setSelectedProvID(saved.id)
+        await refreshProviders()
+        pushToast({ title: '模型列表已更新并保存', body: `共获取 ${fetched.length} 个可用模型`, kind: 'success' })
+      } catch (saveErr: any) {
+        pushToast({
+          title: '模型已拉取，但保存失败',
+          body: saveErr?.message || '请手动点击保存服务商',
+          kind: 'warning',
+        })
+      }
     } catch (err: any) {
       pushToast({ title: '获取模型失败', body: err?.message || '请检查地址与 Key', kind: 'warning' })
     } finally {
@@ -216,9 +327,16 @@ export function SettingsModal() {
 
   const saveProviderDraft = async () => {
     if (!draft) return
+    const trimmedName = draft.name.trim()
+    if (!trimmedName) {
+      pushToast({ title: '请填写服务商名称', body: '', kind: 'warning' })
+      return
+    }
     setSaving(true)
     try {
-      const saved = await api.saveProvider(draft)
+      const saved = await api.saveProvider({ ...draft, name: trimmedName })
+      setSelectedProvID(saved.id)
+      setDraft(structuredClone(saved))
       await refreshProviders()
       if (saved.id === activeProviderID && saved.models.length > 0 && !saved.models.some((m) => m.id === activeModelID)) {
         await selectActiveModel(saved.id, saved.models[0].id, saved.models[0].reasoning_effort)
@@ -287,7 +405,15 @@ export function SettingsModal() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      onClick={() => setSettingsOpen(false)}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          setSettingsOpen(false)
+        }
+        backdropMouseDownRef.current = false
+      }}
     >
       <div
         className="flex h-[640px] w-full max-w-[880px] overflow-hidden rounded-[22px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[0_14px_36px_rgba(0,0,0,0.35)]"
@@ -376,6 +502,29 @@ export function SettingsModal() {
                       </button>
                     )
                   })}
+                  {draft && !providers.some((p) => p.id === draft.id) && (
+                    <button
+                      key={draft.id}
+                      onClick={() => {
+                        setSelectedProvID(draft.id)
+                      }}
+                      className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12.5px] transition ${
+                        selectedProvID === draft.id
+                          ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                          : 'text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 truncate">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                          <span className="truncate">{draft.name || '新第三方服务商'}</span>
+                        </div>
+                        <div className="mt-0.5 truncate pl-3 text-[10.5px] text-[var(--text-secondary)]">
+                          {draft.models.length} 模型 · 未保存
+                        </div>
+                      </div>
+                    </button>
+                  )}
                 </div>
                 <button
                   onClick={addThirdPartyProvider}
@@ -479,9 +628,13 @@ export function SettingsModal() {
                         <button
                           type="button"
                           onClick={async () => {
-                            await api.deleteProvider(draft.id)
+                            const deletingID = draft.id
+                            await api.deleteProvider(deletingID)
+                            const remaining = providers.filter((p) => p.id !== deletingID)
+                            const fallback = remaining[0] || null
+                            setSelectedProvID(fallback?.id || '')
+                            setDraft(fallback ? structuredClone(fallback) : null)
                             await refreshProviders()
-                            setDraft(providers[0] || null)
                           }}
                           className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-red-500"
                         >
@@ -517,6 +670,12 @@ export function SettingsModal() {
                         <input
                           value={manualModelID}
                           onChange={(e) => setManualModelID(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              addManualModel()
+                            }
+                          }}
                           placeholder="手动添加模型 ID"
                           className="apple-input px-2.5 py-1 text-[11.5px]"
                         />
@@ -529,7 +688,7 @@ export function SettingsModal() {
                     {draft.models.map((m, idx) => {
                       const isCurrentDefault = activeProviderID === draft.id && activeModelID === m.id
                       return (
-                        <div key={m.id} className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5">
+                        <div key={`${draft.id}:${m.id}`} className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <input
@@ -700,42 +859,21 @@ export function SettingsModal() {
                             )}
 
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                              <div>
-                                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">最大输出 Token</label>
-                                <select
-                                  value={String(m.max_tokens || 8192)}
-                                  onChange={(e) => updateModel(idx, { max_tokens: Number(e.target.value) })}
-                                  className="apple-input w-full px-3 py-1.5 text-[12px] tabular-nums"
-                                >
-                                  {MAX_TOKEN_PRESETS.map((v) => (
-                                    <option key={v} value={String(v)}>
-                                      {v / 1024}K ({v})
-                                    </option>
-                                  ))}
-                                  <option value="65536">64K (65536)</option>
-                                  {!MAX_TOKEN_PRESETS.includes(m.max_tokens) && m.max_tokens !== 65536 && (
-                                    <option value={String(m.max_tokens)}>{m.max_tokens}</option>
-                                  )}
-                                </select>
-                              </div>
+                              <TokenLimitField
+                                label="最大输出 Token"
+                                value={m.max_tokens || 8192}
+                                presets={MAX_TOKEN_PRESETS}
+                                placeholder="如 16384、64K、128K"
+                                onChange={(val) => updateModel(idx, { max_tokens: val })}
+                              />
 
-                              <div>
-                                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">上下文窗口</label>
-                                <select
-                                  value={String(m.context_window || 128000)}
-                                  onChange={(e) => updateModel(idx, { context_window: Number(e.target.value) })}
-                                  className="apple-input w-full px-3 py-1.5 text-[12px] tabular-nums"
-                                >
-                                  {CTX_WINDOW_PRESETS.map((c) => (
-                                    <option key={c.val} value={String(c.val)}>
-                                      {c.label} ({c.val.toLocaleString()})
-                                    </option>
-                                  ))}
-                                  {!CTX_WINDOW_PRESETS.some((c) => c.val === m.context_window) && (
-                                    <option value={String(m.context_window)}>{m.context_window}</option>
-                                  )}
-                                </select>
-                              </div>
+                              <TokenLimitField
+                                label="上下文窗口"
+                                value={m.context_window || 128000}
+                                presets={CTX_WINDOW_PRESETS}
+                                placeholder="如 65536、384K、1M"
+                                onChange={(val) => updateModel(idx, { context_window: val })}
+                              />
                             </div>
                           </div>
                         </div>
@@ -885,7 +1023,15 @@ export function SettingsModal() {
                       className="apple-input min-w-0 flex-1 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]"
                     />
                     <button
-                      onClick={() => void getWailsBridge()?.OpenWorkspace?.()}
+                      onClick={() => {
+                        const bridge = getWailsBridge()
+                        if (bridge?.OpenWorkspace) {
+                          void bridge.OpenWorkspace()
+                        } else {
+                          setSettingsOpen(false)
+                          openFileManager('')
+                        }
+                      }}
                       className="apple-btn-secondary flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 text-[11.5px]"
                     >
                       <FolderOpen className="h-3.5 w-3.5" /> 打开

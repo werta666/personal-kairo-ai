@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Play,
   Plus,
@@ -14,24 +14,74 @@ import {
   Search,
   Power,
   FileCode2,
+  FileText,
   Link2,
   AlertTriangle,
   X,
 } from 'lucide-react'
-import { ApiError, api, getWailsBridge, type Skill, type SkillRefItem, type SkillStatusView } from '../../lib/api'
+import { ApiError, api, getWailsBridge, type Skill, type SkillFileInfo, type SkillRefItem, type SkillStatusView } from '../../lib/api'
 import { useAppStore } from '../../store/useAppStore'
 
 export function SkillsView() {
-  const { skills, runs, documents, refreshSkills, refreshVault, refreshOutputs, pushToast, openOutput, askAI, setActiveNav } = useAppStore()
+  const {
+    skills,
+    runs,
+    documents,
+    refreshSkills,
+    refreshVault,
+    refreshOutputs,
+    refreshSchedules,
+    refreshCalendar,
+    refreshReportGroups,
+    pushToast,
+    openOutput,
+    askAI,
+    setActiveNav,
+  } = useAppStore()
   const [editing, setEditing] = useState<Skill | null>(null)
   const [runningID, setRunningID] = useState<string | null>(null)
-  const [blockedDelete, setBlockedDelete] = useState<{ skillName: string; refs: SkillRefItem[] } | null>(null)
+  const [blockedDelete, setBlockedDelete] = useState<{ skillId: string; skillName: string; refs: SkillRefItem[] } | null>(null)
+  const [unbinding, setUnbinding] = useState(false)
   const [search, setSearch] = useState('')
   const [importMode, setImportMode] = useState<'none' | 'url' | 'ai'>('none')
   const [urlInput, setUrlInput] = useState('')
   const [aiPrompt, setAiPrompt] = useState('')
   const [installing, setInstalling] = useState(false)
+  const [skillFiles, setSkillFiles] = useState<SkillFileInfo[]>([])
+  const [filesLoading, setFilesLoading] = useState(false)
+  const [activeFile, setActiveFile] = useState<{ path: string; content: string; isBinary: boolean } | null>(null)
+  const [newFilePath, setNewFilePath] = useState('')
+  const [uploadSubdir, setUploadSubdir] = useState('')
+  const [fileSaving, setFileSaving] = useState(false)
   const fileImportRef = useRef<HTMLInputElement>(null)
+  const dirImportRef = useRef<HTMLInputElement>(null)
+  const companionUploadRef = useRef<HTMLInputElement>(null)
+  const companionDirUploadRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    setActiveFile(null)
+    setNewFilePath('')
+    if (!editing?.id) {
+      setSkillFiles([])
+      return
+    }
+    let alive = true
+    setFilesLoading(true)
+    api
+      .listSkillFiles(editing.id)
+      .then((list) => {
+        if (alive) setSkillFiles(Array.isArray(list) ? list : [])
+      })
+      .catch(() => {
+        if (alive) setSkillFiles([])
+      })
+      .finally(() => {
+        if (alive) setFilesLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [editing?.id])
 
   const interruptedRuns = runs.filter((r) => r.status === 'interrupted')
 
@@ -58,10 +108,10 @@ export function SkillsView() {
       slots: [
         {
           key: 'source_data',
-          label: '核心数据表 (.xlsx / .csv)',
+          label: '核心数据表 (.xlsx / .xls / .csv)',
           required: true,
           source: 'file',
-          match: { ext: ['.xlsx', '.csv'], name_contains: ['数据', '明细'] },
+          match: { ext: ['.xlsx', '.xls', '.csv'], name_contains: ['数据', '明细'] },
         },
         {
           key: 'summary_note',
@@ -102,13 +152,121 @@ export function SkillsView() {
         if (!dir) return
         const sk = await api.importLocalSkillDir(dir)
         await refreshSkills()
-        pushToast({ title: '本地 Skill 已导入', body: sk.name, kind: 'success' })
+        pushToast({ title: '本地 Skill 已导入', body: `${sk.name}（附带脚本与参考文件已保留）`, kind: 'success' })
       } catch (err: any) {
         pushToast({ title: '导入失败', body: err?.message || '', kind: 'warning' })
       }
       return
     }
-    fileImportRef.current?.click()
+    dirImportRef.current?.click()
+  }
+
+  const handleFolderUpload = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return
+    const files = Array.from(fileList)
+    const paths = files.map((f) => (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name)
+    const firstSeg = (paths[0] || '').split('/')[0] || ''
+    try {
+      const sk = await api.importSkillFiles(files, paths, firstSeg)
+      await refreshSkills()
+      pushToast({
+        title: '本地技能文件夹已导入',
+        body: `${sk.name}（共上传 ${files.length} 个文件，脚本与参考文件已保留）`,
+        kind: 'success',
+      })
+    } catch (err: any) {
+      pushToast({ title: '导入失败', body: err?.message || '', kind: 'warning' })
+    }
+  }
+
+  const ensureSkillPersistedForFiles = async (): Promise<string | null> => {
+    if (!editing) return null
+    const existing = skills.some((s) => s.skill.id === editing.id)
+    if (existing) return editing.id
+    const saved = await api.saveSkill(editing)
+    await refreshSkills()
+    return saved.id
+  }
+
+  const openSkillFile = async (relPath: string) => {
+    if (!editing?.id) return
+    try {
+      const res = await api.readSkillFile(editing.id, relPath)
+      setActiveFile({ path: res.path, content: res.content, isBinary: res.is_binary })
+    } catch (err: any) {
+      pushToast({ title: '读取文件失败', body: err?.message || '', kind: 'warning' })
+    }
+  }
+
+  const handleCompanionUpload = async (fileList: FileList | null, preserveRelativePath: boolean) => {
+    if (!fileList || fileList.length === 0 || !editing) return
+    try {
+      const skillID = await ensureSkillPersistedForFiles()
+      if (!skillID) return
+      const files = Array.from(fileList)
+      const paths = files.map((f) => {
+        if (!preserveRelativePath) return f.name
+        const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
+        const parts = rel.split('/').filter(Boolean)
+        return parts.length > 1 ? parts.slice(1).join('/') : rel
+      })
+      const updated = await api.uploadSkillFiles(skillID, files, paths, uploadSubdir.trim() || undefined)
+      setSkillFiles(updated)
+      await refreshSkills()
+      pushToast({ title: '附带文件已上传', body: `共 ${files.length} 个文件`, kind: 'success' })
+    } catch (err: any) {
+      pushToast({ title: '上传失败', body: err?.message || '', kind: 'warning' })
+    }
+  }
+
+  const handleCreateSkillFile = async () => {
+    if (!editing) return
+    const rel = newFilePath.trim()
+    if (!rel) return
+    setFileSaving(true)
+    try {
+      const skillID = await ensureSkillPersistedForFiles()
+      if (!skillID) return
+      await api.saveSkillFile(skillID, rel, '')
+      const updated = await api.listSkillFiles(skillID)
+      setSkillFiles(updated)
+      setNewFilePath('')
+      setActiveFile({ path: rel, content: '', isBinary: false })
+      await refreshSkills()
+    } catch (err: any) {
+      pushToast({ title: '创建文件失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setFileSaving(false)
+    }
+  }
+
+  const handleSaveActiveSkillFile = async () => {
+    if (!editing?.id || !activeFile || activeFile.isBinary) return
+    setFileSaving(true)
+    try {
+      await api.saveSkillFile(editing.id, activeFile.path, activeFile.content)
+      const updated = await api.listSkillFiles(editing.id)
+      setSkillFiles(updated)
+      await refreshSkills()
+      pushToast({ title: '文件已保存', body: activeFile.path, kind: 'success' })
+    } catch (err: any) {
+      pushToast({ title: '保存文件失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setFileSaving(false)
+    }
+  }
+
+  const handleDeleteSkillFile = async (relPath: string) => {
+    if (!editing?.id) return
+    try {
+      await api.deleteSkillFile(editing.id, relPath)
+      const updated = await api.listSkillFiles(editing.id)
+      setSkillFiles(updated)
+      if (activeFile?.path === relPath) setActiveFile(null)
+      await refreshSkills()
+    } catch (err: any) {
+      pushToast({ title: '删除文件失败', body: err?.message || '', kind: 'warning' })
+    }
   }
 
   const handleURLInstall = async (e: React.FormEvent) => {
@@ -177,10 +335,21 @@ export function SkillsView() {
               try {
                 const sk = await api.importSkillFile(f)
                 await refreshSkills()
-                pushToast({ title: 'Skill 文件已导入', body: sk.name, kind: 'success' })
+                pushToast({ title: 'Skill 文件已导入', body: `${sk.name}（压缩包附带文件已保留）`, kind: 'success' })
               } catch (err: any) {
                 pushToast({ title: '导入失败', body: err?.message || '', kind: 'warning' })
               }
+              e.target.value = ''
+            }}
+          />
+          <input
+            ref={dirImportRef}
+            type="file"
+            multiple
+            {...({ webkitdirectory: '', directory: '' } as any)}
+            className="hidden"
+            onChange={(e) => {
+              void handleFolderUpload(e.target.files)
               e.target.value = ''
             }}
           />
@@ -364,7 +533,7 @@ export function SkillsView() {
                         label: '新增材料槽位',
                         required: true,
                         source: 'file',
-                        match: { ext: ['.pdf', '.docx', '.xlsx', '.md'], name_contains: [] },
+                        match: { ext: ['.pdf', '.docx', '.xlsx', '.xls', '.md'], name_contains: [] },
                       },
                     ],
                   })
@@ -396,7 +565,7 @@ export function SkillsView() {
                     }
                     setEditing({ ...editing, slots: next })
                   }}
-                  placeholder="扩展名 .xlsx,.csv"
+                  placeholder="扩展名 .xlsx,.xls,.csv"
                   className="apple-input px-2.5 py-1.5 text-[12px]"
                 />
                 <input
@@ -532,6 +701,167 @@ export function SkillsView() {
               className="apple-input w-full p-3 font-mono text-[12px]"
             />
           </div>
+
+          {/* Step 5: Companion files (scripts, references, templates) */}
+          <div className="space-y-3 rounded-xl bg-[var(--bg-canvas)] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-[12px] font-semibold">5. 技能附带文件（脚本 / 指令 / 参考资料）</span>
+                <span className="ml-2 text-[11px] text-[var(--text-secondary)]">
+                  共 {skillFiles.length} 个文件 · 保存于 workspace/skills/{editing.id}/
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={uploadSubdir}
+                  onChange={(e) => setUploadSubdir(e.target.value)}
+                  placeholder="目标子目录（如 scripts）"
+                  className="apple-input w-36 px-2.5 py-1 text-[11.5px]"
+                />
+                <input
+                  ref={companionUploadRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleCompanionUpload(e.target.files, false)
+                    e.target.value = ''
+                  }}
+                />
+                <input
+                  ref={companionDirUploadRef}
+                  type="file"
+                  multiple
+                  {...({ webkitdirectory: '', directory: '' } as any)}
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleCompanionUpload(e.target.files, true)
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => companionUploadRef.current?.click()}
+                  className="apple-btn-secondary flex items-center gap-1 px-2.5 py-1 text-[11.5px]"
+                >
+                  <Upload className="h-3 w-3" /> 上传文件
+                </button>
+                <button
+                  type="button"
+                  onClick={() => companionDirUploadRef.current?.click()}
+                  className="apple-btn-secondary flex items-center gap-1 px-2.5 py-1 text-[11.5px]"
+                >
+                  <FolderOpen className="h-3 w-3" /> 上传文件夹
+                </button>
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                value={newFilePath}
+                onChange={(e) => setNewFilePath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleCreateSkillFile()
+                  }
+                }}
+                placeholder="新建附带文件相对路径，例如 scripts/merge_plan.py 或 references/source_format.md"
+                className="apple-input flex-1 px-2.5 py-1.5 font-mono text-[11.5px]"
+              />
+              <button
+                type="button"
+                disabled={fileSaving || !newFilePath.trim()}
+                onClick={() => void handleCreateSkillFile()}
+                className="apple-btn-secondary px-3 py-1.5 text-[11.5px]"
+              >
+                新建文件
+              </button>
+            </div>
+
+            {filesLoading ? (
+              <div className="text-[11.5px] text-[var(--text-secondary)]">正在加载技能文件...</div>
+            ) : skillFiles.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-2.5 text-[11.5px] text-[var(--text-secondary)]">
+                暂无附带文件。可将 Python 脚本、模板或参考资料上传到此处（支持保留 scripts/、references/ 等目录结构）。
+              </div>
+            ) : (
+              <div className="max-h-44 space-y-1 overflow-y-auto">
+                {skillFiles.map((f) => {
+                  const isSel = activeFile?.path === f.path
+                  return (
+                    <div
+                      key={f.path}
+                      className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[12px] ${
+                        isSel
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void openSkillFile(f.path)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                        <span className="truncate font-mono text-[11.5px]">{f.path}</span>
+                        <span className="shrink-0 text-[10.5px] text-[var(--text-secondary)] tabular-nums">
+                          {f.size < 1024 ? `${f.size} B` : `${(f.size / 1024).toFixed(1)} KB`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSkillFile(f.path)}
+                        title="删除此文件"
+                        className="ml-2 text-[var(--text-secondary)] hover:text-red-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {activeFile && (
+              <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[11.5px] font-medium">{activeFile.path}</span>
+                  <div className="flex items-center gap-1.5">
+                    {!activeFile.isBinary && (
+                      <button
+                        type="button"
+                        disabled={fileSaving}
+                        onClick={() => void handleSaveActiveSkillFile()}
+                        className="apple-btn-primary px-2.5 py-1 text-[11px]"
+                      >
+                        {fileSaving ? '保存中...' : '保存文件'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveFile(null)}
+                      className="apple-btn-secondary px-2 py-1 text-[11px]"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                </div>
+                {activeFile.isBinary ? (
+                  <div className="rounded bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
+                    二进制文件暂不支持在线文本预览，已完整保留在技能目录中供脚本或模板调用。
+                  </div>
+                ) : (
+                  <textarea
+                    rows={10}
+                    value={activeFile.content}
+                    onChange={(e) => setActiveFile({ ...activeFile, content: e.target.value })}
+                    className="apple-input w-full p-2.5 font-mono text-[11.5px] leading-relaxed"
+                  />
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -573,6 +903,41 @@ export function SkillsView() {
                     )}
                   </div>
                   <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">{sv.skill.description || '无描述'}</p>
+                  {(sv.files?.length || 0) > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-[var(--text-secondary)]">附带文件：</span>
+                      {(sv.files || []).slice(0, 8).map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => {
+                            setEditing({
+                              ...sv.skill,
+                              slots: sv.skill.slots || [],
+                              workflow: { steps: sv.skill.workflow?.steps || [] },
+                              output: {
+                                formats: sv.skill.output?.formats || ['md', 'html', 'docx'],
+                                dir: sv.skill.output?.dir || `outputs/${sv.skill.id}`,
+                              },
+                            })
+                            void api
+                              .readSkillFile(sv.skill.id, f.path)
+                              .then((res) => setActiveFile({ path: res.path, content: res.content, isBinary: res.is_binary }))
+                              .catch(() => {})
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
+                        >
+                          <FileCode2 className="h-3 w-3 shrink-0" />
+                          {f.path}
+                        </button>
+                      ))}
+                      {(sv.files?.length || 0) > 8 && (
+                        <span className="text-[10.5px] text-[var(--text-secondary)]">
+                          等共 {sv.files?.length} 个文件
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {(sv.references?.length || 0) > 0 && (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
                       <span>引用来源：</span>
@@ -641,7 +1006,7 @@ export function SkillsView() {
                   <button
                     onClick={async () => {
                       if (sv.references && sv.references.length > 0) {
-                        setBlockedDelete({ skillName: sv.skill.name, refs: sv.references })
+                        setBlockedDelete({ skillId: sv.skill.id, skillName: sv.skill.name, refs: sv.references })
                         return
                       }
                       try {
@@ -650,7 +1015,7 @@ export function SkillsView() {
                         pushToast({ title: 'Skill 已删除', body: sv.skill.name, kind: 'info' })
                       } catch (err: any) {
                         if (err instanceof ApiError && err.status === 409 && Array.isArray(err.data?.references)) {
-                          setBlockedDelete({ skillName: sv.skill.name, refs: err.data.references })
+                          setBlockedDelete({ skillId: sv.skill.id, skillName: sv.skill.name, refs: err.data.references })
                           return
                         }
                         pushToast({ title: '删除失败', body: err?.message || '', kind: 'warning' })
@@ -814,13 +1179,39 @@ export function SkillsView() {
                 </div>
               ))}
             </div>
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setBlockedDelete(null)}
-                className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+                className="apple-btn-secondary px-4 py-1.5 text-[12.5px]"
               >
                 知道了
+              </button>
+              <button
+                type="button"
+                disabled={unbinding}
+                onClick={async () => {
+                  if (!blockedDelete) return
+                  setUnbinding(true)
+                  try {
+                    const res = await api.unbindSkill(blockedDelete.skillId)
+                    await Promise.all([refreshSkills(), refreshSchedules(), refreshCalendar(), refreshReportGroups()])
+                    const { skillName, refs } = blockedDelete
+                    setBlockedDelete(null)
+                    pushToast({
+                      title: '已一键解绑全部引用',
+                      body: `已解除 ${res.unbound || refs.length} 处绑定，现在可删除「${skillName}」`,
+                      kind: 'success',
+                    })
+                  } catch (err: any) {
+                    pushToast({ title: '解绑失败', body: err?.message || '', kind: 'warning' })
+                  } finally {
+                    setUnbinding(false)
+                  }
+                }}
+                className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+              >
+                {unbinding ? '解绑中...' : '一键解绑'}
               </button>
             </div>
           </div>

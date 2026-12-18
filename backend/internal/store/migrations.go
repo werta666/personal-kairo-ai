@@ -298,6 +298,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			completion_tokens INT NOT NULL DEFAULT 0,
 			cached_tokens INT NOT NULL DEFAULT 0,
 			total_tokens INT NOT NULL DEFAULT 0,
+			context_used INT NOT NULL DEFAULT 0,
 			context_window INT NOT NULL DEFAULT 128000,
 			ttft_ms INT NOT NULL DEFAULT 0,
 			duration_ms INT NOT NULL DEFAULT 0,
@@ -310,6 +311,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_telemetry_session ON chat_telemetry(session_id, id);`,
+		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS context_used INT NOT NULL DEFAULT 0;`,
 
 		`CREATE TABLE IF NOT EXISTS chat_messages (
 			id BIGSERIAL PRIMARY KEY,

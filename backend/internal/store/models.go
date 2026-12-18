@@ -413,6 +413,7 @@ type ChatTelemetry struct {
 	CompletionTokens int              `json:"completion_tokens"`
 	CachedTokens     int              `json:"cached_tokens"`
 	TotalTokens      int              `json:"total_tokens"`
+	ContextUsed      int              `json:"context_used"`
 	ContextWindow    int              `json:"context_window"`
 	TTFTMs           int64            `json:"ttft_ms"`
 	DurationMs       int64            `json:"duration_ms"`

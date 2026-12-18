@@ -21,7 +21,7 @@ func ExtractText(absPath string) (text string, mimeType string, err error) {
 	}
 
 	switch ext {
-	case ".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".log", ".html", ".htm":
+	case ".md", ".txt", ".json", ".yaml", ".yml", ".log", ".html", ".htm":
 		b, err := os.ReadFile(absPath)
 		if err != nil {
 			return "", mimeType, err
@@ -29,13 +29,24 @@ func ExtractText(absPath string) (text string, mimeType string, err error) {
 		if ext == ".md" {
 			mimeType = "text/markdown"
 		}
-		return string(b), mimeType, nil
+		return DecodeTextBytes(b), mimeType, nil
+	case ".csv", ".tsv":
+		t, err := extractCSV(absPath)
+		if ext == ".tsv" {
+			mimeType = "text/tab-separated-values"
+		} else {
+			mimeType = "text/csv"
+		}
+		return t, mimeType, err
 	case ".docx":
 		t, err := extractDOCX(absPath)
 		return t, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", err
 	case ".xlsx":
 		t, err := extractXLSX(absPath)
 		return t, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", err
+	case ".xls":
+		t, err := extractXLS(absPath)
+		return t, "application/vnd.ms-excel", err
 	case ".pptx":
 		t, err := extractPPTX(absPath)
 		return t, "application/vnd.openxmlformats-officedocument.presentationml.presentation", err

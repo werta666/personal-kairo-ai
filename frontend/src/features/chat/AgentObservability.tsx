@@ -134,7 +134,7 @@ export function AgentTelemetryBar({ items, summary, streaming, liveStatus, model
           <HoverTip
             footer="点击查看实时请求"
             rows={[
-              { label: 'Token 用量', value: `${formatTokens(totalTokens)} tok` },
+              { label: '累计 Token 消耗', value: `${formatTokens(totalTokens)} tok` },
               { label: '缓存命中', value: `${cacheRate.toFixed(0)}%` },
               { label: '缓存读写', value: `读缓存 ${formatTokens(cachedTokens)} · 新增 ${formatTokens(newPromptTokens)}` },
               { label: '输入 / 输出', value: `${formatTokens(promptTokens)} / ${formatTokens(outputTokens)}` },
@@ -280,18 +280,31 @@ export function AgentObservabilityPanel({
           <div className="apple-card space-y-3.5 p-4">
             {/* Multi-segment bar */}
             <div>
-              <div className="mb-1.5 flex h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-                {segments.map((seg) => {
-                  const pct = (seg.val / Math.max(bdTotal, ctxWindow * 0.2)) * 100
-                  if (pct <= 0) return null
-                  return (
-                    <div
-                      key={seg.key}
-                      style={{ width: `${Math.min(100, pct)}%`, backgroundColor: seg.color }}
-                      title={`${seg.label}: ${formatTokens(seg.val)}`}
-                    />
-                  )
-                })}
+              <div className="relative mb-1.5 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                <div
+                  className="flex h-full overflow-hidden rounded-full transition-all duration-300"
+                  style={{
+                    width: `${ctxPct > 0 ? Math.min(100, ctxPct) : 0}%`,
+                    minWidth: ctxUsed > 0 ? '6px' : undefined,
+                  }}
+                >
+                  {segments.map((seg) => {
+                    const pct = (seg.val / bdTotal) * 100
+                    if (pct <= 0) return null
+                    return (
+                      <div
+                        key={seg.key}
+                        style={{ width: `${pct}%`, backgroundColor: seg.color }}
+                        title={`${seg.label}: ${formatTokens(seg.val)}`}
+                      />
+                    )
+                  })}
+                </div>
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 w-px bg-[var(--text-secondary)]/45"
+                  style={{ left: '78%' }}
+                  title="自动压缩阈值 78%"
+                />
               </div>
               <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-secondary)] tabular-nums">
                 {segments.map((seg) => (
@@ -309,7 +322,7 @@ export function AgentObservabilityPanel({
               <MetricTile label="距压缩阈值" value={formatTokens(distToCompress)} sub="阈值 78%" />
               <MetricTile label="缓存命中率" value={`${(summary?.cache_hit_rate ?? 0).toFixed(1)}%`} sub={`命中 ${formatTokens(summary?.cached_tokens ?? 0)}`} />
               <MetricTile label="生成速度" value={`${(summary?.avg_tok_per_sec ?? 0).toFixed(0)} tok/s`} sub={`${summary?.rounds ?? 0} 轮请求`} />
-              <MetricTile label="工具运作步数" value={`${summary?.total_steps ?? 0} 步`} sub={`总计 ${formatTokens(summary?.total_tokens ?? 0)}`} />
+              <MetricTile label="工具运作步数" value={`${summary?.total_steps ?? 0} 步`} sub={`累计消耗 ${formatTokens(summary?.total_tokens ?? 0)}`} />
               <MetricTile label="异常与错误" value={`${summary?.error_count ?? 0}`} sub={summary?.error_count ? '查看轨迹详情' : '运行正常'} />
             </div>
           </div>
@@ -384,30 +397,38 @@ export function AgentObservabilityPanel({
         )}
 
         {/* Context trend stacked bars */}
-        {(tab === 'all' || tab === 'trend') && items.length > 0 && (
-          <div className="apple-card p-4">
-            <div className="mb-2 flex items-center justify-between text-[12px] font-semibold">
-              <span>轮次上下文增量趋势</span>
-              <span className="text-[11px] font-normal text-[var(--text-secondary)] tabular-nums">窗口上限 {formatTokens(ctxWindow)}</span>
+        {(tab === 'all' || tab === 'trend') && items.length > 0 && (() => {
+          const getRoundCtx = (r: ChatTelemetry) =>
+            r.context_used && r.context_used > 0 ? r.context_used : r.prompt_tokens + r.completion_tokens
+          const maxVal = Math.max(1, ...items.map(getRoundCtx))
+          return (
+            <div className="apple-card p-4">
+              <div className="mb-2 flex items-center justify-between text-[12px] font-semibold">
+                <span>轮次上下文增量趋势</span>
+                <span className="text-[11px] font-normal text-[var(--text-secondary)] tabular-nums">窗口上限 {formatTokens(ctxWindow)}</span>
+              </div>
+              <div className="flex h-24 items-end gap-2 pt-2">
+                {items.map((r) => {
+                  const val = getRoundCtx(r)
+                  const hPct = Math.max(12, Math.round((val / maxVal) * 100))
+                  return (
+                    <div key={r.id} className="group relative flex h-full flex-1 flex-col items-center justify-end gap-1">
+                      <span className="text-[9.5px] text-[var(--text-secondary)] tabular-nums">{formatTokens(val)}</span>
+                      <div className="flex w-full flex-1 items-end justify-center">
+                        <div
+                          style={{ height: `${hPct}%` }}
+                          title={`R${r.round_index}: 上下文 ${formatTokens(val)} · 累计消耗 ${formatTokens(r.total_tokens)}`}
+                          className="w-full max-w-[28px] rounded-t-md bg-[var(--accent)]/85 transition group-hover:bg-[var(--accent)]"
+                        />
+                      </div>
+                      <span className="text-[10px] text-[var(--text-secondary)] tabular-nums">R{r.round_index}</span>
+                    </div>
+                  )
+                })}
+              </div>
             </div>
-            <div className="flex h-20 items-end gap-1.5 pt-2">
-              {items.map((r) => {
-                const maxVal = Math.max(1, ...items.map((x) => x.total_tokens))
-                const hPct = Math.max(10, Math.round((r.total_tokens / maxVal) * 100))
-                return (
-                  <div key={r.id} className="group relative flex flex-1 flex-col items-center gap-1">
-                    <div
-                      style={{ height: `${hPct}%` }}
-                      title={`R${r.round_index}: ${formatTokens(r.total_tokens)} tok`}
-                      className="w-full max-w-[26px] rounded-t-md bg-[var(--accent)]/85 transition group-hover:bg-[var(--accent)]"
-                    />
-                    <span className="text-[10px] text-[var(--text-secondary)] tabular-nums">R{r.round_index}</span>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        )}
+          )
+        })()}
       </div>
     </div>
   )

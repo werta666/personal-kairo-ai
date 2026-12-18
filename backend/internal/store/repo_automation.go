@@ -413,6 +413,36 @@ func (s *Store) GetSkillReferences(ctx context.Context, skillID string) ([]Skill
 	return refs, nil
 }
 
+func (s *Store) UnbindSkillReferences(ctx context.Context, skillID string) (int64, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var total int64
+	if tag, err := tx.Exec(ctx, `UPDATE scheduled_tasks SET skill_id = '', enabled = FALSE, updated_at = now() WHERE skill_id = $1`, skillID); err != nil {
+		return 0, err
+	} else {
+		total += tag.RowsAffected()
+	}
+	if tag, err := tx.Exec(ctx, `UPDATE calendar_events SET skill_id = '', status = CASE WHEN kind = 'skill_cron' THEN 'paused' ELSE status END WHERE skill_id = $1 AND status = 'active'`, skillID); err != nil {
+		return 0, err
+	} else {
+		total += tag.RowsAffected()
+	}
+	if tag, err := tx.Exec(ctx, `UPDATE report_groups SET skill_id = '', enabled = FALSE, updated_at = now() WHERE skill_id = $1`, skillID); err != nil {
+		return 0, err
+	} else {
+		total += tag.RowsAffected()
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 func (s *Store) AddDocumentTag(ctx context.Context, docID uuid.UUID, tag string) error {
 	if tag == "" {
 		return nil

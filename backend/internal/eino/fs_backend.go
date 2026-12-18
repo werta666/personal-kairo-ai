@@ -1,10 +1,13 @@
 package eino
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -329,4 +332,56 @@ func (w *WorkspaceFS) Edit(_ context.Context, req *filesystem.EditRequest) error
 	}
 	w.notifyOutputFile(p)
 	return nil
+}
+
+// Execute implements filesystem.Shell so the Agent can run Python/shell scripts bundled with Skills.
+func (w *WorkspaceFS) Execute(ctx context.Context, input *filesystem.ExecuteRequest) (*filesystem.ExecuteResponse, error) {
+	if input == nil || strings.TrimSpace(input.Command) == "" {
+		return nil, fmt.Errorf("command required")
+	}
+	runCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+	}
+
+	cmd := einoShellCommand(runCtx, input.Command)
+	hideEinoCmd(cmd)
+	cmd.Dir = w.root
+
+	var combined bytes.Buffer
+	cmd.Stdout = &combined
+	cmd.Stderr = &combined
+
+	err := cmd.Run()
+	raw := combined.Bytes()
+	const maxOutBytes = 64 * 1024
+	truncated := false
+	if len(raw) > maxOutBytes {
+		raw = raw[:maxOutBytes]
+		truncated = true
+	}
+	outStr := strings.ToValidUTF8(decodeEinoShellBytes(raw), "")
+
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			code = -1
+			if outStr == "" {
+				outStr = err.Error()
+			} else {
+				outStr += "\n" + err.Error()
+			}
+		}
+	}
+
+	return &filesystem.ExecuteResponse{
+		Output:    outStr,
+		ExitCode:  &code,
+		Truncated: truncated,
+	}, nil
 }

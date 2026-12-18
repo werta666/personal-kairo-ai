@@ -186,6 +186,9 @@ func TestLiveEinoAgentFlowActivation(t *testing.T) {
 	if tel.ToolSteps < 2 || tel.PromptTokens != 1000 || tel.CachedTokens != 656 || sum.CacheHitRate <= 60 {
 		t.Fatalf("unexpected telemetry metrics: tel=%+v sum=%+v", tel, sum)
 	}
+	if tel.ContextUsed <= 0 || tel.ContextUsed >= tel.PromptTokens || sum.ContextUsed != tel.ContextUsed {
+		t.Fatalf("expected single-request context_used < cumulative prompt_tokens, got context_used=%d sum.context_used=%d prompt_tokens=%d", tel.ContextUsed, sum.ContextUsed, tel.PromptTokens)
+	}
 
 	// Verify session auto-titled & remained in group "项目分析".
 	sessions, err := application.Store.ListChatSessions(ctx)

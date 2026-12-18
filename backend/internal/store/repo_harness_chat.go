@@ -407,14 +407,14 @@ func (s *Store) AppendChatTelemetry(ctx context.Context, t *ChatTelemetry) error
 	return s.Pool.QueryRow(ctx, `
 		INSERT INTO chat_telemetry (
 			session_id, round_index, model_name, status,
-			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_window,
+			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_used, context_window,
 			ttft_ms, duration_ms, tok_per_sec, tool_steps, usage_source,
 			breakdown, trace, sources, error_message
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		RETURNING id, created_at
 	`,
 		t.SessionID, t.RoundIndex, t.ModelName, t.Status,
-		t.PromptTokens, t.CompletionTokens, t.CachedTokens, t.TotalTokens, t.ContextWindow,
+		t.PromptTokens, t.CompletionTokens, t.CachedTokens, t.TotalTokens, t.ContextUsed, t.ContextWindow,
 		t.TTFTMs, t.DurationMs, t.TokPerSec, t.ToolSteps, t.UsageSource,
 		bdRaw, trRaw, srRaw, t.ErrorMessage,
 	).Scan(&t.ID, &t.CreatedAt)
@@ -423,7 +423,7 @@ func (s *Store) AppendChatTelemetry(ctx context.Context, t *ChatTelemetry) error
 func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]ChatTelemetry, SessionTelemetrySummary, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, session_id, round_index, model_name, status,
-			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_window,
+			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_used, context_window,
 			ttft_ms, duration_ms, tok_per_sec, tool_steps, usage_source,
 			breakdown, trace, sources, error_message, created_at
 		FROM chat_telemetry WHERE session_id = $1 ORDER BY round_index ASC, id ASC
@@ -444,7 +444,7 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 		var bdRaw, trRaw, srRaw []byte
 		if err := rows.Scan(
 			&t.ID, &t.SessionID, &t.RoundIndex, &t.ModelName, &t.Status,
-			&t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.TotalTokens, &t.ContextWindow,
+			&t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.TotalTokens, &t.ContextUsed, &t.ContextWindow,
 			&t.TTFTMs, &t.DurationMs, &t.TokPerSec, &t.ToolSteps, &t.UsageSource,
 			&bdRaw, &trRaw, &srRaw, &t.ErrorMessage, &t.CreatedAt,
 		); err != nil {
@@ -453,6 +453,9 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 		_ = json.Unmarshal(bdRaw, &t.Breakdown)
 		_ = json.Unmarshal(trRaw, &t.Trace)
 		_ = json.Unmarshal(srRaw, &t.Sources)
+
+		effectiveCtx := EffectiveContextUsed(t)
+		t.ContextUsed = effectiveCtx
 		items = append(items, t)
 
 		sum.Rounds++
@@ -460,7 +463,7 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 		sum.TotalTokens += t.TotalTokens
 		sum.PromptTokens += t.PromptTokens
 		sum.CachedTokens += t.CachedTokens
-		sum.ContextUsed = t.PromptTokens + t.CompletionTokens
+		sum.ContextUsed = effectiveCtx
 		if t.ContextWindow > 0 {
 			sum.ContextWindow = t.ContextWindow
 		}
@@ -482,6 +485,22 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 		sum.AvgTokPerSec = tokRateSum / float64(tokRateCount)
 	}
 	return items, sum, rows.Err()
+}
+
+// EffectiveContextUsed returns single-request context occupancy, falling back
+// cleanly for legacy rows recorded before context_used was persisted.
+func EffectiveContextUsed(t ChatTelemetry) int {
+	if t.ContextUsed > 0 {
+		return t.ContextUsed
+	}
+	bdSum := t.Breakdown.System + t.Breakdown.Tools + t.Breakdown.Skills + t.Breakdown.History + t.Breakdown.ToolOutputs
+	if t.ToolSteps > 0 && bdSum > 0 {
+		return bdSum
+	}
+	if t.ToolSteps > 0 {
+		return (t.PromptTokens + t.CompletionTokens) / (t.ToolSteps + 1)
+	}
+	return t.PromptTokens + t.CompletionTokens
 }
 
 func (s *Store) ListChatMessages(ctx context.Context, sessionID uuid.UUID) ([]ChatMessage, error) {

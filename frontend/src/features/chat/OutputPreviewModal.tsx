@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { X, FolderOpen, FileText, Loader2, AlertCircle, FileOutput } from 'lucide-react'
 import { api, type OutputRecord } from '../../lib/api'
+import { SpreadsheetViewer } from '../../components/SpreadsheetViewer'
 
 // 对话内产物预览弹窗：点「查看」后直接在对话上方弹出预览，不再跳转到产出区页面。
 export function OutputPreviewModal({
@@ -69,8 +70,8 @@ export function OutputPreviewModal({
   const isHtml = fmt === 'html' || fmt === 'htm'
   const htmlDoc = html || (isHtml ? content : '')
   const textContent = markdown || content
-  const isPlain = ['txt', 'log', 'csv', 'json', 'yaml', 'yml'].includes(fmt)
-  const unsupported = ['pdf', 'doc', 'xls', 'ppt'].includes(fmt)
+  const isPlain = !markdown && ['txt', 'log', 'csv', 'json', 'yaml', 'yml'].includes(fmt)
+  const unsupported = ['pdf', 'doc', 'ppt'].includes(fmt)
 
   return (
     <div
@@ -137,6 +138,10 @@ export function OutputPreviewModal({
               srcDoc={htmlDoc}
               className="h-[58vh] w-full rounded-xl border border-[var(--border-hairline)] bg-white"
             />
+          ) : ['xlsx', 'xls', 'csv', 'tsv'].includes(fmt) && textContent ? (
+            <div className="h-[58vh]">
+              <SpreadsheetViewer content={textContent} ext={fmt} />
+            </div>
           ) : isPlain ? (
             <pre className="max-h-[58vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 font-mono text-[12px] leading-relaxed text-[var(--text-primary)]">
               {textContent || '（空文件）'}

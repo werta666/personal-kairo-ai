@@ -3,6 +3,7 @@ package automation
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -134,7 +135,7 @@ func (s *Service) StartReportGroupSession(ctx context.Context, groupID uuid.UUID
 		s.emit("chat_sessions.updated", sess)
 	}
 
-	prompt := buildReportSessionPrompt(*g, *sk, docs, periodKey, triggerReason)
+	prompt := buildReportSessionPrompt(s.workspaceDir, *g, *sk, docs, periodKey, triggerReason)
 	gCopy := *g
 	skCopy := *sk
 
@@ -244,6 +245,7 @@ func (s *Service) runReportSessionTurn(
 		Mode:                      "standard",
 		Permission:                "workspace",
 		ExtraInstruction:          extraInst,
+		MaxIterations:             50,
 		SuppressGlobalOutputToast: true,
 		OnTurnOutput: func(rec store.OutputRecord) {
 			capturedMu.Lock()
@@ -284,6 +286,7 @@ func (s *Service) runReportSessionTurn(
 
 			s.registerInteraction(inter)
 			_ = s.store.UpdateReportGroupSession(askCtx, g.ID, &sessionID, "waiting_input", "等待用户交互确认", time.Now().UTC())
+			g.LastStatus = "waiting_input"
 			if s.emit != nil {
 				s.emit("report_group.updated", g)
 				s.emit("interaction.required", inter)
@@ -296,6 +299,7 @@ func (s *Service) runReportSessionTurn(
 			case ans, ok := <-inter.answerCh:
 				s.clearLiveInteraction(sid)
 				_ = s.store.UpdateReportGroupSession(askCtx, g.ID, &sessionID, "running", triggerReason, time.Now().UTC())
+				g.LastStatus = "running"
 				if s.emit != nil {
 					s.emit("report_group.updated", g)
 				}
@@ -311,9 +315,14 @@ func (s *Service) runReportSessionTurn(
 		},
 	}
 
+	var streamErrMsg string
 	err := s.agent.ChatStream(ctx, sessionID, opts, userPrompt, func(ev eino.StreamEvent) {
 		if ev.Type == "delta" && ev.Content != "" {
 			fullReply.WriteString(ev.Content)
+		} else if ev.Type == "error" && ev.Content != "" {
+			streamErrMsg = ev.Content
+		} else if ev.Type == "telemetry" && ev.Telemetry != nil && ev.Telemetry.Status == "error" && ev.Telemetry.ErrorMessage != "" {
+			streamErrMsg = ev.Telemetry.ErrorMessage
 		}
 		s.applyLiveEvent(sid, g.ID.String(), g.Name, ev)
 	})
@@ -331,6 +340,19 @@ func (s *Service) runReportSessionTurn(
 	capturedMu.Lock()
 	outRec := capturedOutput
 	capturedMu.Unlock()
+
+	if outRec == nil && (streamErrMsg != "" || strings.HasPrefix(replyStr, "[执行遇到错误：")) {
+		errMsg := streamErrMsg
+		if errMsg == "" {
+			errMsg = replyStr
+		}
+		_ = s.store.UpdateReportGroupSession(context.Background(), g.ID, &sessionID, "failed", errMsg, time.Now().UTC())
+		s.finishLiveSession(sid, g.ID.String(), g.Name, "error", errMsg)
+		if s.emit != nil {
+			s.emit("report_group.updated", g)
+		}
+		return
+	}
 
 	if outRec != nil {
 		// If the agent wrote a Markdown report and the group configured multiple/specific target formats (e.g. xlsx/pptx),
@@ -370,6 +392,7 @@ func (s *Service) runReportSessionTurn(
 		}
 		s.registerInteraction(inter)
 		_ = s.store.UpdateReportGroupSession(context.Background(), g.ID, &sessionID, "waiting_input", "等待用户回复 AI 提问", time.Now().UTC())
+		g.LastStatus = "waiting_input"
 		s.finishLiveSession(sid, g.ID.String(), g.Name, "done", "")
 		if s.emit != nil {
 			s.emit("report_group.updated", g)
@@ -677,10 +700,44 @@ func (s *Service) finishLiveSession(sessionID, groupID, groupName, status, errMs
 	}
 }
 
-func buildReportSessionPrompt(g store.ReportGroup, sk store.Skill, docs []eino.LoadedSlotDoc, periodKey, triggerReason string) string {
+func buildReportSessionPrompt(workspaceDir string, g store.ReportGroup, sk store.Skill, docs []eino.LoadedSlotDoc, periodKey, triggerReason string) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("请执行报表产出组「%s」（周期：%s，触发原因：%s）。\n\n", g.Name, periodKey, triggerReason))
 	b.WriteString(fmt.Sprintf("### 引用技能：%s (`%s`)\n", sk.Name, sk.ID))
+	dirRel := sk.DirPath
+	if dirRel == "" {
+		dirRel = "skills/" + sk.ID
+	}
+	skillAbsDir := filepath.Join(workspaceDir, filepath.FromSlash(dirRel))
+	var companionFiles []string
+	_ = filepath.WalkDir(skillAbsDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || p == skillAbsDir || d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			if wErr == nil && d != nil && d.IsDir() && (strings.HasPrefix(d.Name(), ".") || d.Name() == "__pycache__") && p != skillAbsDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(skillAbsDir, p)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		low := strings.ToLower(relSlash)
+		if low == "manifest.yaml" || low == "manifest.yml" || low == "skill.md" {
+			return nil
+		}
+		companionFiles = append(companionFiles, relSlash)
+		return nil
+	})
+	sort.Strings(companionFiles)
+	b.WriteString(fmt.Sprintf("技能目录：`%s`（相对工作区：`%s`）\n", filepath.ToSlash(skillAbsDir), dirRel))
+	if len(companionFiles) > 0 {
+		b.WriteString("技能附带文件（可通过 `read_file` 查看或通过 `execute` 运行脚本）：\n")
+		for _, cf := range companionFiles {
+			b.WriteString(fmt.Sprintf("- `%s/%s`\n", dirRel, cf))
+		}
+		b.WriteString("\n")
+	}
 	if strings.TrimSpace(sk.SkillMD) != "" {
 		b.WriteString("#### 技能规范 (SKILL.md)\n")
 		b.WriteString(sk.SkillMD)

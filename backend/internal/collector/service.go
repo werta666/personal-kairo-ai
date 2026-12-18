@@ -1,7 +1,6 @@
 package collector
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
@@ -44,6 +44,7 @@ type SkillStatusView struct {
 	References          []store.SkillRefItem `json:"references"`
 	ScheduledRefCount   int                  `json:"scheduled_ref_count"`
 	ReportGroupRefCount int                  `json:"report_group_ref_count"`
+	Files               []SkillFileInfo      `json:"files,omitempty"`
 }
 
 // SkillInUseError is returned when deleting a Skill that is still referenced by schedules or report groups.
@@ -227,56 +228,40 @@ func (s *Service) DeleteSkill(ctx context.Context, id string) error {
 	return nil
 }
 
-// ImportFromLocalDir imports a local skill folder containing SKILL.md and/or manifest.yaml.
+// ImportFromLocalDir imports a local skill folder containing SKILL.md and/or manifest.yaml
+// along with all companion files (scripts, references, templates, etc.).
 func (s *Service) ImportFromLocalDir(ctx context.Context, srcDir string) (*store.Skill, error) {
-	info, err := os.Stat(srcDir)
-	if err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("无效的本地技能目录: %s", srcDir)
+	bundle, skillRoot, err := collectLocalDirSkillBundle(srcDir)
+	if err != nil {
+		return nil, err
 	}
-	manifestBytes, _ := os.ReadFile(filepath.Join(srcDir, "manifest.yaml"))
-	skillMDBytes, _ := os.ReadFile(filepath.Join(srcDir, "SKILL.md"))
-	if len(manifestBytes) == 0 && len(skillMDBytes) == 0 {
-		return nil, fmt.Errorf("目录中未找到 SKILL.md 或 manifest.yaml")
-	}
-	return s.parseAndSaveSkill(ctx, filepath.Base(srcDir), manifestBytes, skillMDBytes)
+	return s.parseAndSaveSkillWithFiles(ctx, bundle, skillRoot)
 }
 
-// ImportFromUpload imports a .zip skill archive or standalone .md/.yaml skill file.
+// ImportFromUpload imports a .zip skill archive (preserving all companion files) or standalone .md/.yaml skill file.
 func (s *Service) ImportFromUpload(ctx context.Context, filename string, data []byte) (*store.Skill, error) {
 	ext := strings.ToLower(filepath.Ext(filename))
 	base := strings.TrimSuffix(filepath.Base(filename), ext)
 	if ext == ".zip" {
-		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		bundle, err := extractZipSkillBundle(base, data)
 		if err != nil {
-			return nil, fmt.Errorf("解析压缩包失败: %w", err)
+			return nil, err
 		}
-		var manifestBytes, skillMDBytes []byte
-		for _, f := range zr.File {
-			if f.FileInfo().IsDir() {
-				continue
-			}
-			bn := strings.ToLower(filepath.Base(f.Name))
-			rc, err := f.Open()
-			if err != nil {
-				continue
-			}
-			b, _ := io.ReadAll(io.LimitReader(rc, 2<<20))
-			_ = rc.Close()
-			if bn == "manifest.yaml" || bn == "manifest.yml" {
-				manifestBytes = b
-			} else if bn == "skill.md" {
-				skillMDBytes = b
-			}
-		}
-		if len(manifestBytes) == 0 && len(skillMDBytes) == 0 {
-			return nil, fmt.Errorf("压缩包中未找到 SKILL.md 或 manifest.yaml")
-		}
-		return s.parseAndSaveSkill(ctx, base, manifestBytes, skillMDBytes)
+		return s.parseAndSaveSkillWithFiles(ctx, bundle, "")
 	}
 	if ext == ".yaml" || ext == ".yml" {
 		return s.parseAndSaveSkill(ctx, base, data, nil)
 	}
 	return s.parseAndSaveSkill(ctx, base, nil, data)
+}
+
+// ImportFromFiles imports an uploaded folder (map of relative path -> bytes) preserving all companion files.
+func (s *Service) ImportFromFiles(ctx context.Context, folderName string, files map[string][]byte) (*store.Skill, error) {
+	bundle, err := extractFileMapSkillBundle(folderName, files)
+	if err != nil {
+		return nil, err
+	}
+	return s.parseAndSaveSkillWithFiles(ctx, bundle, "")
 }
 
 // InstallFromURL downloads a remote SKILL.md, manifest.yaml, or .zip package and installs it.
@@ -298,7 +283,7 @@ func (s *Service) InstallFromURL(ctx context.Context, rawURL string) (*store.Ski
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSkillTotalBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -307,6 +292,33 @@ func (s *Service) InstallFromURL(ctx context.Context, rawURL string) (*store.Ski
 		name = "remote-skill.md"
 	}
 	return s.ImportFromUpload(ctx, name, data)
+}
+
+func (s *Service) parseAndSaveSkillWithFiles(ctx context.Context, bundle *skillBundle, srcRoot string) (*store.Skill, error) {
+	saved, err := s.parseAndSaveSkill(ctx, bundle.FallbackName, bundle.ManifestBytes, bundle.SkillMDBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(bundle.Files) > 0 {
+		dstDir := filepath.Join(s.workspaceDir, filepath.FromSlash(saved.DirPath))
+		sameDir := false
+		if srcRoot != "" {
+			if absSrc, err1 := filepath.Abs(srcRoot); err1 == nil {
+				if absDst, err2 := filepath.Abs(dstDir); err2 == nil && absSrc == absDst {
+					sameDir = true
+				}
+			}
+		}
+		if !sameDir {
+			if err := writeSkillBundleFiles(dstDir, bundle.Files); err != nil {
+				return nil, fmt.Errorf("写入技能附带文件失败: %w", err)
+			}
+			if s.emit != nil {
+				s.emit("skill.updated", saved)
+			}
+		}
+	}
+	return saved, nil
 }
 
 func (s *Service) parseAndSaveSkill(ctx context.Context, fallbackName string, manifestBytes, skillMDBytes []byte) (*store.Skill, error) {
@@ -410,6 +422,7 @@ func (s *Service) ListSkillsWithStatus(ctx context.Context) (any, error) {
 			continue
 		}
 		view := computeStatus(*sk, batch)
+		view.Files = listSkillFiles(filepath.Join(s.workspaceDir, filepath.FromSlash(sk.DirPath)))
 		if refs, rErr := s.store.GetSkillReferences(ctx, sk.ID); rErr == nil {
 			view.References = refs
 			for _, ref := range refs {
@@ -426,6 +439,121 @@ func (s *Service) ListSkillsWithStatus(ctx context.Context) (any, error) {
 		out = append(out, view)
 	}
 	return out, nil
+}
+
+func (s *Service) resolveSkillDir(ctx context.Context, skillID string) (string, error) {
+	sk, err := s.store.GetSkill(ctx, skillID)
+	if err != nil || sk == nil {
+		return "", fmt.Errorf("skill %s not found", skillID)
+	}
+	dirPath := sk.DirPath
+	if dirPath == "" {
+		dirPath = "skills/" + sk.ID
+	}
+	return filepath.Abs(filepath.Join(s.workspaceDir, filepath.FromSlash(dirPath)))
+}
+
+func (s *Service) resolveSkillCompanionFile(ctx context.Context, skillID, relPath string) (skillDir string, cleanedRel string, absTarget string, err error) {
+	skillDir, err = s.resolveSkillDir(ctx, skillID)
+	if err != nil {
+		return "", "", "", err
+	}
+	cleanedRel, err = cleanSkillRelPath(relPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	if isSkillMetaFile(cleanedRel) {
+		return "", "", "", fmt.Errorf("SKILL.md 与 manifest.yaml 请在技能编辑器主面板修改")
+	}
+	absTarget = filepath.Clean(filepath.Join(skillDir, filepath.FromSlash(cleanedRel)))
+	relCheck, relErr := filepath.Rel(skillDir, absTarget)
+	if relErr != nil || relCheck == "." || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+		return "", "", "", fmt.Errorf("非法文件路径: %s", relPath)
+	}
+	return skillDir, cleanedRel, absTarget, nil
+}
+
+func (s *Service) ListSkillFiles(ctx context.Context, skillID string) ([]SkillFileInfo, error) {
+	skillDir, err := s.resolveSkillDir(ctx, skillID)
+	if err != nil {
+		return nil, err
+	}
+	files := listSkillFiles(skillDir)
+	if files == nil {
+		files = []SkillFileInfo{}
+	}
+	return files, nil
+}
+
+func (s *Service) SaveSkillFile(ctx context.Context, skillID, relPath string, data []byte) (*SkillFileInfo, error) {
+	if int64(len(data)) > maxSkillFileBytes {
+		return nil, fmt.Errorf("文件大小超过限制（32MB）")
+	}
+	_, cleanedRel, absTarget, err := s.resolveSkillCompanionFile(ctx, skillID, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
+		return nil, err
+	}
+	mode := os.FileMode(0o644)
+	if strings.HasSuffix(strings.ToLower(cleanedRel), ".sh") {
+		mode = 0o755
+	}
+	if err := os.WriteFile(absTarget, data, mode); err != nil {
+		return nil, err
+	}
+	if s.emit != nil {
+		s.emit("skill.updated", map[string]string{"id": skillID})
+	}
+	return &SkillFileInfo{Path: cleanedRel, Size: int64(len(data))}, nil
+}
+
+func (s *Service) ReadSkillFile(ctx context.Context, skillID, relPath string) (content string, isBinary bool, size int64, err error) {
+	_, _, absTarget, err := s.resolveSkillCompanionFile(ctx, skillID, relPath)
+	if err != nil {
+		return "", false, 0, err
+	}
+	info, err := os.Stat(absTarget)
+	if err != nil || info.IsDir() {
+		return "", false, 0, fmt.Errorf("文件不存在: %s", relPath)
+	}
+	const maxPreviewBytes = 512 * 1024
+	f, err := os.Open(absTarget)
+	if err != nil {
+		return "", false, 0, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes))
+	if err != nil {
+		return "", false, 0, err
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		return "", true, info.Size(), nil
+	}
+	return string(raw), false, info.Size(), nil
+}
+
+func (s *Service) DeleteSkillFile(ctx context.Context, skillID, relPath string) error {
+	skillDir, _, absTarget, err := s.resolveSkillCompanionFile(ctx, skillID, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(absTarget); err != nil {
+		return err
+	}
+	// Prune empty subdirectories up to skillDir.
+	for dir := filepath.Dir(absTarget); dir != skillDir && strings.HasPrefix(dir, skillDir+string(filepath.Separator)); dir = filepath.Dir(dir) {
+		entries, rErr := os.ReadDir(dir)
+		if rErr != nil || len(entries) > 0 {
+			break
+		}
+		_ = os.Remove(dir)
+	}
+	if s.emit != nil {
+		s.emit("skill.updated", map[string]string{"id": skillID})
+	}
+	return nil
 }
 
 // OnDocumentArchived inspects newly archived files and matches them into active Skill slots.

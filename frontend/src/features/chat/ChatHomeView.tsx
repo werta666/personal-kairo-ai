@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type WheelEvent as ReactWheelEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
+  ArrowDown,
   ArrowUp,
   Plus,
   Folder,
@@ -42,6 +43,7 @@ import {
   type SourceRef,
 } from '../../lib/api'
 import { folderGroupName, useAppStore } from '../../store/useAppStore'
+import { formatTokenCompact } from '../../lib/tokenUnits'
 import { ReasoningSlider } from '../../components/ReasoningSlider'
 import { AgentObservabilityPanel, AgentTelemetryBar, type ObsTab } from './AgentObservability'
 import { WorkspaceInspector } from './WorkspaceInspector'
@@ -120,6 +122,7 @@ export function ChatHomeView() {
     setActiveNav,
     setSettingsOpen,
     openOutput,
+    openFileManager,
     refreshVault,
     refreshCalendar,
     refreshSkills,
@@ -173,7 +176,10 @@ export function ChatHomeView() {
   const fileRef = useRef<HTMLInputElement>(null)
   const imgRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const endRef = useRef<HTMLDivElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const isPinnedToBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
+  const [showScrollDown, setShowScrollDown] = useState(false)
 
   // 从资源管理器拖拽文件/文件夹到对话区的状态
   const [dragActive, setDragActive] = useState(false)
@@ -195,8 +201,22 @@ export function ChatHomeView() {
     () => (activeSessionID ? pendingInteractions.find((p) => p.session_id === activeSessionID) : undefined),
     [activeSessionID, pendingInteractions],
   )
+  const assistantOrdinalByIdx = useMemo(() => {
+    const map: Record<number, number> = {}
+    let count = 0
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i].role === 'assistant') {
+        count += 1
+        map[i] = count
+      }
+    }
+    return map
+  }, [messages])
 
   useEffect(() => {
+    isPinnedToBottomRef.current = true
+    lastScrollTopRef.current = 0
+    setShowScrollDown(false)
     setThinkingText('')
     setInlineOption('')
     setInlineReply('')
@@ -255,9 +275,53 @@ export function ChatHomeView() {
     }
   }, [chatDraftPrompt, clearChatDraftPrompt])
 
+  const handleScrollContainerScroll = () => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const curTop = el.scrollTop
+    const scrollingUp = curTop < lastScrollTopRef.current - 2
+    lastScrollTopRef.current = curTop
+    const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight
+    if (scrollingUp) {
+      isPinnedToBottomRef.current = false
+      setShowScrollDown(distanceFromBottom > 24)
+      return
+    }
+    const pinned = distanceFromBottom <= 40
+    isPinnedToBottomRef.current = pinned
+    setShowScrollDown((prev) => (prev === !pinned ? prev : !pinned))
+  }
+
+  const handleScrollContainerWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0 && isPinnedToBottomRef.current) {
+      isPinnedToBottomRef.current = false
+      setShowScrollDown(true)
+    }
+  }
+
+  const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    isPinnedToBottomRef.current = true
+    setShowScrollDown(false)
+    el.scrollTo({ top: el.scrollHeight, behavior })
+  }
+
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' })
+    if (!isPinnedToBottomRef.current) return
+    const el = scrollContainerRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastScrollTopRef.current = el.scrollTop
   }, [messages, streaming, activeTools, bgLive?.live_content, bgLive?.thinking_content, bgLive?.active_tools, sessionInteraction?.id])
+
+  useEffect(() => {
+    if (!sessionInteraction?.id) return
+    const timer = window.setTimeout(() => {
+      scrollToBottom('smooth')
+    }, 50)
+    return () => window.clearTimeout(timer)
+  }, [sessionInteraction?.id])
 
   useEffect(() => {
     const el = textareaRef.current
@@ -371,7 +435,45 @@ export function ChatHomeView() {
       content: '',
       created_at: new Date().toISOString(),
     }
+    isPinnedToBottomRef.current = true
+    setShowScrollDown(false)
     setMessages((prev) => [...prev, tempUser, tempAssistant])
+
+    let pendingDelta = ''
+    let pendingThinking = ''
+    let rafId: number | null = null
+
+    const flushStreamBuffers = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      if (pendingThinking) {
+        const chunk = pendingThinking
+        pendingThinking = ''
+        setThinkingText((prev) => prev + chunk)
+      }
+      if (pendingDelta) {
+        const chunk = pendingDelta
+        pendingDelta = ''
+        setMessages((prev) => {
+          const copy = [...prev]
+          const last = copy[copy.length - 1]
+          if (last && last.role === 'assistant') {
+            copy[copy.length - 1] = { ...last, content: last.content + chunk }
+          }
+          return copy
+        })
+      }
+    }
+
+    const scheduleFlush = () => {
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        flushStreamBuffers()
+      })
+    }
 
     try {
       await api.streamChat(
@@ -391,10 +493,13 @@ export function ChatHomeView() {
           if (ev.type === 'status' && ev.content) {
             setLiveStatus(ev.content)
           } else if (ev.type === 'thinking' && ev.content) {
-            setThinkingText((prev) => prev + ev.content)
+            pendingThinking += ev.content
+            scheduleFlush()
           } else if (ev.type === 'tool_start' && ev.tool) {
+            flushStreamBuffers()
             setActiveTools((prev) => [...prev, { name: ev.tool! }])
           } else if (ev.type === 'tool_end' && ev.tool) {
+            flushStreamBuffers()
             setActiveTools((prev) => {
               const idx = [...prev].reverse().findIndex((t) => t.name === ev.tool && !t.done)
               if (idx === -1) return [...prev, { name: ev.tool!, done: true, duration: ev.duration_ms }]
@@ -404,6 +509,7 @@ export function ChatHomeView() {
               return copy
             })
           } else if (ev.type === 'artifact' && ev.artifact_id && ev.artifact_kind) {
+            flushStreamBuffers()
             setMsgArtifacts((prev) => ({
               ...prev,
               [assistantMsgID]: [
@@ -416,15 +522,10 @@ export function ChatHomeView() {
               ],
             }))
           } else if (ev.type === 'delta' && ev.content) {
-            setMessages((prev) => {
-              const copy = [...prev]
-              const last = copy[copy.length - 1]
-              if (last && last.role === 'assistant') {
-                copy[copy.length - 1] = { ...last, content: last.content + ev.content }
-              }
-              return copy
-            })
+            pendingDelta += ev.content
+            scheduleFlush()
           } else if (ev.type === 'telemetry') {
+            flushStreamBuffers()
             if (ev.telemetry) {
               setTelemetryItems((prev) => [...prev, ev.telemetry!])
             }
@@ -432,6 +533,7 @@ export function ChatHomeView() {
               setTelemetrySummary(ev.session_summary)
             }
           } else if (ev.type === 'error' && ev.content) {
+            flushStreamBuffers()
             pushToast({ title: '对话错误', body: ev.content, kind: 'warning' })
           }
         },
@@ -440,6 +542,7 @@ export function ChatHomeView() {
     } catch (err: any) {
       pushToast({ title: '发送失败', body: err?.message || '', kind: 'warning' })
     } finally {
+      flushStreamBuffers()
       setStreaming(false)
       setLiveStatus('idle')
       // 把本轮助手消息的时间戳更新为完成时刻，用于把本轮生成的产物卡片准确归属到这条结论后面。
@@ -696,7 +799,8 @@ export function ChatHomeView() {
   const revealOutputFolder = async (output: OutputRecord) => {
     const bridge = getWailsBridge()
     if (!bridge?.RevealOutputFolder) {
-      pushToast({ title: '仅桌面端支持打开文件夹', body: output.rel_path, kind: 'warning' })
+      setPreviewOutput(null)
+      openFileManager(output.rel_path)
       return
     }
     try {
@@ -922,7 +1026,7 @@ export function ChatHomeView() {
             <button
               type="button"
               onClick={() => void pickAttachFiles()}
-              title="上传文件（自动入库并转 Markdown 分析，支持 docx/xlsx/pptx/csv/md；也可直接拖拽文件到对话区）"
+              title="上传文件（自动入库并转 Markdown 分析，支持 docx/xlsx/xls/pptx/csv/md；也可直接拖拽文件到对话区）"
               className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
             >
               <Plus className="h-4 w-4" />
@@ -1087,7 +1191,7 @@ export function ChatHomeView() {
                                   <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
                                     {m.supports_vision && <span>识图</span>}
                                     {m.supports_reasoning && <span>思考</span>}
-                                    <span>{Math.round((m.context_window || 128000) / 1000)}K</span>
+                                    <span>{formatTokenCompact(m.context_window || 128000)}</span>
                                   </div>
                                 </div>
                                 {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
@@ -1162,7 +1266,7 @@ export function ChatHomeView() {
         </div>
       )}
       {/* Main chat canvas */}
-      <div className="relative flex flex-1 flex-col overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <button
           onClick={() => setInspectorOpen(!inspectorOpen)}
           title={inspectorOpen ? '收起工作区速览' : '展开工作区速览'}
@@ -1206,16 +1310,18 @@ export function ChatHomeView() {
           </div>
         ) : (
           <>
-            <div className="flex-1 overflow-y-auto px-6 pb-8 pt-12">
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleScrollContainerScroll}
+              onWheel={handleScrollContainerWheel}
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 pb-8 pt-12"
+            >
               <div className="mx-auto max-w-[760px] space-y-6">
                 {messages.map((m, mIdx) => {
                   const producedOutputs = m.role === 'assistant' ? outputsForMessage(mIdx) : []
                   const parsedUser = m.role === 'user' ? parseUserMessageContent(m.content) : null
                   // 助手消息按顺序对应会话中第 N 轮 telemetry，取真实耗时展示在 Kairo 名字右侧。
-                  const assistantOrdinal =
-                    m.role === 'assistant'
-                      ? messages.slice(0, mIdx + 1).filter((mm) => mm.role === 'assistant').length
-                      : 0
+                  const assistantOrdinal = m.role === 'assistant' ? assistantOrdinalByIdx[mIdx] || 0 : 0
                   const durationMs =
                     m.role === 'assistant'
                       ? telemetryItems.find((t) => t.round_index === assistantOrdinal)?.duration_ms
@@ -1251,9 +1357,7 @@ export function ChatHomeView() {
                         </div>
                         <div className="rounded-2xl rounded-tl-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-5 py-3.5 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-card)]">
                           <div className="markdown-body">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                              {m.content || (streaming ? '思考中...' : '')}
-                            </ReactMarkdown>
+                            <MarkdownMessage content={m.content || (streaming ? '思考中...' : '')} />
                           </div>
                         </div>
                         {roundSources.length > 0 && (
@@ -1458,9 +1562,7 @@ export function ChatHomeView() {
 
                     <div className="rounded-2xl rounded-tl-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-5 py-3.5 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-card)]">
                       <div className="markdown-body">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                          {bgLive.live_content || '正在分析材料与规划步骤...'}
-                        </ReactMarkdown>
+                        <MarkdownMessage content={bgLive.live_content || '正在分析材料与规划步骤...'} />
                       </div>
                     </div>
                   </div>
@@ -1536,11 +1638,20 @@ export function ChatHomeView() {
                     </div>
                   </div>
                 )}
-                <div ref={endRef} />
               </div>
             </div>
 
-            <div className="flex justify-center px-6 pb-4 pt-2">
+            <div className="relative flex justify-center px-6 pb-4 pt-2">
+              {showScrollDown && (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom('smooth')}
+                  className="absolute -top-11 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-chrome)]/95 px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-float)] backdrop-blur transition hover:bg-[var(--bg-surface)]"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                  回到底部
+                </button>
+              )}
               {composerBlock}
             </div>
           </>
@@ -1617,7 +1728,7 @@ function SourceDocIcon({ relPath }: { relPath: string }) {
   const color =
     ext === 'docx'
       ? '#2B7CD3'
-      : ext === 'xlsx'
+      : ext === 'xlsx' || ext === 'xls'
         ? '#1E9E66'
         : ext === 'pptx'
           ? '#E0662E'
@@ -1686,3 +1797,9 @@ function fileToDataURL(file: File): Promise<string> {
     reader.readAsDataURL(file)
   })
 }
+
+const REMARK_PLUGINS = [remarkGfm]
+
+const MarkdownMessage = memo(function MarkdownMessage({ content }: { content: string }) {
+  return <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{content}</ReactMarkdown>
+})

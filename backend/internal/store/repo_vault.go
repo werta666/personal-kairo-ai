@@ -15,7 +15,8 @@ import (
 // CurrentIndexVersion 是当前资料库分块/检索词结构的版本号。
 // 代码逻辑升级后递增该值，Vault 启动扫描会发现旧版本文档并自动重建索引。
 // v3：只有知识库（memory/，含笔记与导入文件）生成 RAG 分块，解析记录（library/）不再索引。
-const CurrentIndexVersion = 3
+// v4：新增 .xls 表格解析与 .csv/.tsv 编码及分隔符自动识别。
+const CurrentIndexVersion = 4
 
 func (s *Store) GetDocumentByPath(ctx context.Context, relPath string) (*Document, error) {
 	var d Document

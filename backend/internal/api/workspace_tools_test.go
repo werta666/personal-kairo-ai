@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -166,4 +168,107 @@ func TestWorkspaceToolsFileSaveAndPreview(t *testing.T) {
 			t.Fatalf("expected 403 for escaping path, got status=%d body=%s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestWorkspaceToolsFileManagerCRUD(t *testing.T) {
+	wsDir := t.TempDir()
+	for _, sys := range []string{"outputs", "library", "memory"} {
+		if err := os.MkdirAll(filepath.Join(wsDir, sys), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := chi.NewRouter()
+	Deps{Config: config.Config{WorkspaceDir: wsDir}}.registerWorkspaceToolsRoutes(r)
+
+	// 1. mkdir inside outputs
+	mkBody, _ := json.Marshal(map[string]string{"parent": "outputs", "name": "2026-12"})
+	req := httptest.NewRequest(http.MethodPost, "/workspace-tools/mkdir", bytes.NewReader(mkBody))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mkdir status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. multipart upload into outputs/2026-12
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("dir", "outputs/2026-12")
+	_ = mw.WriteField("paths", "sub/report.txt")
+	fw, err := mw.CreateFormFile("file", "report.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write([]byte("hello report\n"))
+	_ = mw.Close()
+
+	uReq := httptest.NewRequest(http.MethodPost, "/workspace-tools/upload", &mp)
+	uReq.Header.Set("Content-Type", mw.FormDataContentType())
+	uRec := httptest.NewRecorder()
+	r.ServeHTTP(uRec, uReq)
+	if uRec.Code != http.StatusOK {
+		t.Fatalf("upload status=%d body=%s", uRec.Code, uRec.Body.String())
+	}
+
+	// 3. download uploaded file
+	dReq := httptest.NewRequest(http.MethodGet, "/workspace-tools/download?path=outputs/2026-12/sub/report.txt", nil)
+	dRec := httptest.NewRecorder()
+	r.ServeHTTP(dRec, dReq)
+	if dRec.Code != http.StatusOK || dRec.Body.String() != "hello report\n" {
+		t.Fatalf("download status=%d body=%q", dRec.Code, dRec.Body.String())
+	}
+	if !strings.Contains(dRec.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected Content-Disposition attachment, got %q", dRec.Header().Get("Content-Disposition"))
+	}
+
+	// 4. protect system top-level directories from deletion
+	pDelReq := httptest.NewRequest(http.MethodDelete, "/workspace-tools/file?path=outputs", nil)
+	pDelRec := httptest.NewRecorder()
+	r.ServeHTTP(pDelRec, pDelReq)
+	if pDelRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting system dir outputs, got %d", pDelRec.Code)
+	}
+
+	// 5. delete uploaded file
+	delReq := httptest.NewRequest(http.MethodDelete, "/workspace-tools/file?path=outputs/2026-12/sub/report.txt", nil)
+	delRec := httptest.NewRecorder()
+	r.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete file status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "outputs/2026-12/sub/report.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected uploaded file to be deleted")
+	}
+}
+
+func TestWorkspaceToolsDefaultRootListsSkills(t *testing.T) {
+	wsDir := t.TempDir()
+	skillScript := filepath.Join(wsDir, "skills", "demo-skill", "scripts", "merge_plan.py")
+	if err := os.MkdirAll(filepath.Dir(skillScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillScript, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := chi.NewRouter()
+	Deps{Config: config.Config{WorkspaceDir: wsDir}}.registerWorkspaceToolsRoutes(r)
+
+	req := httptest.NewRequest(http.MethodGet, "/workspace-tools/tree?workspace_id=default&path=skills/demo-skill/scripts", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET skills tree status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "merge_plan.py") {
+		t.Fatalf("expected merge_plan.py in tree response, got %s", rec.Body.String())
+	}
+
+	// Missing built-in dir should return empty entries cleanly
+	mReq := httptest.NewRequest(http.MethodGet, "/workspace-tools/tree?workspace_id=default&path=memory", nil)
+	mRec := httptest.NewRecorder()
+	r.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for missing built-in dir memory, got %d body=%s", mRec.Code, mRec.Body.String())
+	}
 }

@@ -12,7 +12,7 @@ export function TitleBar() {
     setSidebarCollapsed,
     newChatSession,
     setSpotlightOpen,
-    setSettingsOpen,
+    openFileManager,
   } = useAppStore()
   const bridge = getWailsBridge()
 
@@ -20,7 +20,7 @@ export function TitleBar() {
     if (bridge?.OpenWorkspace) {
       void bridge.OpenWorkspace()
     } else {
-      setSettingsOpen(true)
+      openFileManager('')
     }
   }
 
