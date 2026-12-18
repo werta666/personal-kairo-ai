@@ -179,6 +179,9 @@ func (w *WorkspaceFS) Read(_ context.Context, req *filesystem.ReadRequest) (*fil
 	if err != nil {
 		return nil, err
 	}
+	if info, stErr := os.Stat(p); stErr == nil && info.IsDir() {
+		return nil, fmt.Errorf("path %q is a directory, use ls or glob instead", req.FilePath)
+	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
@@ -355,14 +358,8 @@ func (w *WorkspaceFS) Execute(ctx context.Context, input *filesystem.ExecuteRequ
 	cmd.Stderr = &combined
 
 	err := cmd.Run()
-	raw := combined.Bytes()
-	const maxOutBytes = 64 * 1024
-	truncated := false
-	if len(raw) > maxOutBytes {
-		raw = raw[:maxOutBytes]
-		truncated = true
-	}
-	outStr := strings.ToValidUTF8(decodeEinoShellBytes(raw), "")
+	rawOut := strings.ToValidUTF8(decodeEinoShellBytes(combined.Bytes()), "")
+	outStr, truncated := truncateHeadTailUTF8(rawOut, MaxToolOutputBytes)
 
 	code := 0
 	if err != nil {

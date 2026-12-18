@@ -243,6 +243,9 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	if len(historyMsgs) > 0 {
 		lastLoadedMsgID = historyMsgs[len(historyMsgs)-1].ID
 	}
+	// 核心记忆放入静态 System 前缀；与当前句相关的动态记忆只贴在最新一条 User 消息末尾，避免破坏跨轮次 KV Prompt Cache。
+	coreMemBlock, relatedMemBlock := a.recallMemorySplit(ctx, userText)
+
 	var einoHistory []*schema.Message
 	if ctxSummary != "" {
 		// 把历史摘要作为上下文前缀注入，让模型知道较早对话中的结论与约束。
@@ -255,6 +258,9 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		case "user":
 			isLatestUser := idx == len(historyMsgs)-1
 			msgText := m.Content
+			if isLatestUser && relatedMemBlock != "" {
+				msgText += relatedMemBlock
+			}
 			if isLatestUser && len(opts.Attachments) > 0 {
 				if attachBlock := a.buildAttachmentBlock(ctx, scopedFS, opts.Attachments); attachBlock != "" {
 					msgText += "\n\n" + attachBlock
@@ -318,25 +324,11 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		handlers = append(handlers, fmw)
 	}
 
-	instruction := RenderBaseInstruction(opts.Mode)
-	// 运行上下文只补一行当前时间与系统/Python 命令，其余目录/权限由工具在执行时自行处理。
-	pyCmd := detectPythonCommand()
-	instruction += fmt.Sprintf("\n\n运行上下文：当前时间 %s，系统 %s，Python 命令 `%s`（调用脚本优先使用此命令）。", time.Now().Format("2006-01-02 15:04"), runtime.GOOS, pyCmd)
-
-	// 注入用户在设置里自定义的系统提示词（追加在内置核心提示词之后）。
+	var customPrompt string
 	if st, stErr := a.store.GetSettings(ctx, a.cfg); stErr == nil {
-		if custom := strings.TrimSpace(st.SystemPrompt); custom != "" {
-			instruction += "\n\n【用户自定义系统提示词（请优先遵循）】\n" + custom
-		}
+		customPrompt = st.SystemPrompt
 	}
-
-	// 注入长期记忆：核心画像/偏好始终带上，与当前问题相关的记忆按相关度补充。
-	if memBlock := a.recallMemoryBlock(ctx, userText); memBlock != "" {
-		instruction += memBlock
-	}
-	if extra := strings.TrimSpace(opts.ExtraInstruction); extra != "" {
-		instruction += "\n\n" + extra
-	}
+	instruction := buildStaticSystemInstruction(opts.Mode, customPrompt, coreMemBlock, opts.ExtraInstruction, time.Now())
 
 	// 接入 Eino 官方 summarization 中间件：上下文接近模型窗口上限时自动压缩历史并落库。
 	var compressState *compressionState
@@ -948,10 +940,17 @@ func (a *AgentService) buildTools(ctx context.Context, ws *store.WorkspaceProfil
 		SkillID  string `json:"skill_id,omitempty" jsonschema:"description=关联自动检查的 Skill ID"`
 		EventID  string `json:"event_id,omitempty" jsonschema:"description=complete 时传入事件 UUID"`
 	}
-	calTool, err := utils.InferTool("calendar_manage", "查询、创建或完成工作日历提醒与定时任务", func(ctx context.Context, in calIn) (any, error) {
+	calTool, err := utils.InferTool("calendar_manage", "查询（含当前精确时间 server_now）、创建或完成工作日历提醒与定时任务", func(ctx context.Context, in calIn) (any, error) {
 		switch in.Action {
 		case "list":
-			return a.calendar.ListEvents(ctx)
+			evs, err := a.calendar.ListEvents(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"server_now": time.Now().Format(time.RFC3339),
+				"events":     evs,
+			}, nil
 		case "create":
 			ev := &store.CalendarEvent{
 				Title:    in.Title,
@@ -1277,4 +1276,46 @@ func detectPythonCommand() string {
 		}
 	}
 	return "python3"
+}
+
+func weekdayZH(w time.Weekday) string {
+	switch w {
+	case time.Sunday:
+		return "周日"
+	case time.Monday:
+		return "周一"
+	case time.Tuesday:
+		return "周二"
+	case time.Wednesday:
+		return "周三"
+	case time.Thursday:
+		return "周四"
+	case time.Friday:
+		return "周五"
+	case time.Saturday:
+		return "周六"
+	default:
+		return ""
+	}
+}
+
+// buildStaticSystemInstruction 构造跨轮次字节稳定的 System 指令前缀：
+// 仅保留身份原则、当日日期、运行环境、用户自定义提示词与核心画像；动态时间与随句记忆不放入 System。
+func buildStaticSystemInstruction(mode, customPrompt, coreMemBlock, extraInstruction string, now time.Time) string {
+	instruction := RenderBaseInstruction(mode)
+	pyCmd := detectPythonCommand()
+	instruction += fmt.Sprintf(
+		"\n\n运行环境：今日日期 %s（%s），系统 %s，Python 命令 `%s`（调用脚本优先使用此命令；涉及具体小时分钟的日程计算请先调用 calendar_manage 查询当前时间）。",
+		now.Format("2006-01-02"), weekdayZH(now.Weekday()), runtime.GOOS, pyCmd,
+	)
+	if custom := strings.TrimSpace(customPrompt); custom != "" {
+		instruction += "\n\n【用户自定义系统提示词（请优先遵循）】\n" + custom
+	}
+	if coreMemBlock != "" {
+		instruction += coreMemBlock
+	}
+	if extra := strings.TrimSpace(extraInstruction); extra != "" {
+		instruction += "\n\n" + extra
+	}
+	return instruction
 }

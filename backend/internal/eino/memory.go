@@ -30,35 +30,47 @@ func memoryKindLabel(kind string) string {
 	}
 }
 
-// recallMemoryBlock 在每轮对话开始前召回相关长期记忆并拼成提示词片段：
-//   - 核心记忆（用户画像、偏好）始终注入，保证助手“记得你是谁”；
-//   - 与当前问题相关的其他记忆按相关度补充；
-//   - 总长度受控（约 1600 字），避免长期记忆反过来挤占上下文。
+// recallMemoryBlock 保留兼容调用：合并核心画像与当轮相关记忆。
 func (a *AgentService) recallMemoryBlock(ctx context.Context, userText string) string {
+	core, related := a.recallMemorySplit(ctx, userText)
+	return core + related
+}
+
+// recallMemorySplit 将长期记忆拆分为两部分以保护云端 KV Prompt Cache 前缀稳定：
+//   - coreBlock：用户画像与长期偏好（放入 System Prompt，跨轮次保持字节稳定）；
+//   - relatedBlock：按本轮问题检索的动态记忆（仅拼入当轮 User 消息，不破坏 System 前缀）。
+func (a *AgentService) recallMemorySplit(ctx context.Context, userText string) (coreBlock string, relatedBlock string) {
 	if a.store == nil {
-		return ""
+		return "", ""
 	}
 	core, _ := a.store.ListCoreMemories(ctx, 6)
-	related, _ := a.store.SearchMemories(ctx, userText, 6)
+	var related []store.MemoryItem
+	if strings.TrimSpace(userText) != "" {
+		related, _ = a.store.SearchMemories(ctx, userText, 6)
+	}
 
 	seen := map[string]bool{}
-	usedIDs := make([]store.MemoryItem, 0, len(core)+len(related))
-	add := func(list []store.MemoryItem) {
-		for _, m := range list {
-			key := m.ID.String()
-			if seen[key] {
-				continue
-			}
+	var coreItems, relItems, allUsed []store.MemoryItem
+	for _, m := range core {
+		key := m.ID.String()
+		if !seen[key] {
 			seen[key] = true
-			usedIDs = append(usedIDs, m)
+			coreItems = append(coreItems, m)
+			allUsed = append(allUsed, m)
 		}
 	}
-	add(core)
-	add(related)
-	if len(usedIDs) == 0 {
-		return ""
+	for _, m := range related {
+		key := m.ID.String()
+		if !seen[key] {
+			seen[key] = true
+			relItems = append(relItems, m)
+			allUsed = append(allUsed, m)
+		}
 	}
-	// 标记这些记忆刚刚被使用过（异步更新失败不影响对话）。
+	if len(allUsed) == 0 {
+		return "", ""
+	}
+	// 标记这些记忆刚刚被使用过（异步更新 last_used_at，不改变核心记忆排序键 updated_at）。
 	go func(items []store.MemoryItem) {
 		tctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -67,27 +79,34 @@ func (a *AgentService) recallMemoryBlock(ctx context.Context, userText string) s
 			ids = append(ids, it.ID)
 		}
 		a.store.TouchMemories(tctx, ids)
-	}(usedIDs)
+	}(allUsed)
 
-	const maxRunes = 1600
-	var b strings.Builder
-	b.WriteString("\n\n【长期记忆（系统自动从过往对话沉淀，请自然参考，不要生硬复述）】\n")
-	total := 0
-	for _, m := range usedIDs {
-		line := fmt.Sprintf("- [%s] %s\n", memoryKindLabel(m.Kind), strings.TrimSpace(m.Content))
-		n := utf8.RuneCountInString(line)
-		if total+n > maxRunes {
-			// 超出预算时截断最后一条，保证信息完整优先。
-			remain := maxRunes - total
-			if remain > 30 {
-				b.WriteString(shortRunes(strings.TrimSpace(m.Content), remain-12) + "\n")
-			}
-			break
+	formatList := func(header string, items []store.MemoryItem, maxRunes int) string {
+		if len(items) == 0 {
+			return ""
 		}
-		b.WriteString(line)
-		total += n
+		var b strings.Builder
+		b.WriteString(header)
+		total := 0
+		for _, m := range items {
+			line := fmt.Sprintf("- [%s] %s\n", memoryKindLabel(m.Kind), strings.TrimSpace(m.Content))
+			n := utf8.RuneCountInString(line)
+			if total+n > maxRunes {
+				remain := maxRunes - total
+				if remain > 30 {
+					b.WriteString(shortRunes(strings.TrimSpace(m.Content), remain-12) + "\n")
+				}
+				break
+			}
+			b.WriteString(line)
+			total += n
+		}
+		return b.String()
 	}
-	return b.String()
+
+	coreBlock = formatList("\n\n【核心记忆（用户画像与长期偏好，跨轮稳定）】\n", coreItems, 900)
+	relatedBlock = formatList("\n\n【本轮相关长期记忆参考（请自然参考，不要生硬复述）】\n", relItems, 800)
+	return coreBlock, relatedBlock
 }
 
 // memoryExtraction 是模型抽取出的单条记忆结构。

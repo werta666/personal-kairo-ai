@@ -276,8 +276,6 @@ func (s *Store) Migrate(ctx context.Context) error {
 		// 上下文自动压缩：保存滚动摘要及摘要已覆盖到的最后一条消息 ID，下一轮只加载其后的新消息。
 		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS context_summary TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS summary_upto_id BIGINT NOT NULL DEFAULT 0;`,
-		// 溯源卡片：记录每轮回答实际引用的知识库来源文档。
-		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]'::jsonb;`,
 
 		`CREATE TABLE IF NOT EXISTS workspaces (
 			id TEXT PRIMARY KEY,
@@ -312,6 +310,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_telemetry_session ON chat_telemetry(session_id, id);`,
 		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS context_used INT NOT NULL DEFAULT 0;`,
+		// 溯源卡片：记录每轮回答实际引用的知识库来源文档。
+		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]'::jsonb;`,
 
 		`CREATE TABLE IF NOT EXISTS chat_messages (
 			id BIGSERIAL PRIMARY KEY,

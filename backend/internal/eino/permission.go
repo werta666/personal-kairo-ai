@@ -4,9 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/compose"
 )
+
+// MaxToolOutputBytes caps any single tool output injected into conversation history
+// so oversized logs or directory greps do not bloat context or trigger premature cache drops.
+const MaxToolOutputBytes = 16 * 1024
 
 // Permission modes (mirrors Codex-style sandbox tiers).
 const (
@@ -72,7 +78,8 @@ func checkToolPermission(mode, name, args string) (bool, string) {
 	return true, ""
 }
 
-// PermissionMiddleware returns an Eino tool middleware enforcing the permission mode.
+// PermissionMiddleware returns an Eino tool middleware enforcing the permission mode
+// and capping oversized tool outputs with Head-Tail folding.
 // Denied calls and recoverable tool errors (such as out-of-workspace path probes)
 // return a readable tool result instead of crashing the agent run with NodeRunError.
 func PermissionMiddleware(mode string) compose.ToolMiddleware {
@@ -92,6 +99,10 @@ func PermissionMiddleware(mode string) compose.ToolMiddleware {
 					})
 					return &compose.ToolOutput{Result: string(b)}, nil
 				}
+				if err == nil && out != nil && len(out.Result) > MaxToolOutputBytes {
+					folded, _ := truncateHeadTailUTF8(out.Result, MaxToolOutputBytes)
+					out = &compose.ToolOutput{Result: folded}
+				}
 				return out, err
 			}
 		},
@@ -104,4 +115,56 @@ func PermissionMiddleware(mode string) compose.ToolMiddleware {
 			}
 		},
 	}
+}
+
+// truncateHeadTailUTF8 keeps the beginning (first error/context) and ending (final summary/traceback)
+// of an oversized UTF-8 string while collapsing repetitive middle content.
+func truncateHeadTailUTF8(s string, maxBytes int) (string, bool) {
+	s = strings.ToValidUTF8(s, "")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	omittedNotice := func(omitted int) string {
+		if omitted >= 1024 {
+			return fmt.Sprintf("\n\n...[输出较长已头尾折叠，中间省略约 %.1f KB]...\n\n", float64(omitted)/1024.0)
+		}
+		return fmt.Sprintf("\n\n...[输出较长已头尾折叠，中间省略 %d 字节]...\n\n", omitted)
+	}
+	sampleMarker := omittedNotice(len(s))
+	avail := maxBytes - len(sampleMarker) - 16
+	if avail < 64 {
+		// Tiny budget fallback: keep pure valid UTF-8 prefix.
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end], true
+	}
+	headBudget := avail / 2
+	tailBudget := avail - headBudget
+
+	headEnd := headBudget
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	if nl := strings.LastIndexByte(s[:headEnd], '\n'); nl > headEnd/2 {
+		headEnd = nl + 1
+	}
+
+	tailStart := len(s) - tailBudget
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	if nl := strings.IndexByte(s[tailStart:], '\n'); nl >= 0 && nl < (len(s)-tailStart)/2 {
+		tailStart += nl + 1
+	}
+
+	omitted := tailStart - headEnd
+	if omitted <= 0 {
+		return s, false
+	}
+	return s[:headEnd] + omittedNotice(omitted) + s[tailStart:], true
 }

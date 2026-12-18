@@ -2,6 +2,7 @@ package eino
 
 import (
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -64,5 +65,17 @@ func TestEstimateMessageAndSummaryExtraction(t *testing.T) {
 	small := schema.UserMessage("a")
 	if estimateMessageForContext(big) <= estimateMessageForContext(small) {
 		t.Fatal("expected Chinese message to estimate more tokens than a single ascii char")
+	}
+}
+
+func TestBuildStaticSystemInstructionPrefixStability(t *testing.T) {
+	t1 := time.Date(2026, 12, 18, 9, 1, 0, 0, time.FixedZone("CST", 8*3600))
+	t2 := time.Date(2026, 12, 18, 23, 59, 0, 0, time.FixedZone("CST", 8*3600))
+
+	core := "\n\n【核心记忆（用户画像与长期偏好，跨轮稳定）】\n- [偏好] 回答简洁直接\n"
+	s1 := buildStaticSystemInstruction("standard", "始终中文", core, "", t1)
+	s2 := buildStaticSystemInstruction("standard", "始终中文", core, "", t2)
+	if s1 != s2 {
+		t.Fatalf("expected system instruction prefix to remain identical across minutes on same day:\n%s\nVS\n%s", s1, s2)
 	}
 }

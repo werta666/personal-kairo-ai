@@ -398,12 +398,20 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, actionName string,
 }
 
 // DynamicTools exposes active plugin actions as Eino BaseTools to the ChatModelAgent.
+// Plugin IDs are sorted so the serialized OpenAI `tools` JSON prefix stays byte-stable across requests (KV Prompt Cache).
 func (m *Manager) DynamicTools(_ context.Context, allowScript bool) []tool.BaseTool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	ids := make([]string, 0, len(m.plugins))
+	for id := range m.plugins {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
 	var out []tool.BaseTool
-	for _, spec := range m.plugins {
+	for _, id := range ids {
+		spec := m.plugins[id]
 		for _, act := range spec.Actions {
 			if act.Type == "script" && !allowScript {
 				continue
