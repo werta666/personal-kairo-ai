@@ -34,6 +34,7 @@ export type NavTarget =
   | 'schedules'
   | 'collections'
   | 'vault'
+  | 'study'
   | 'files'
   | 'skills'
   | 'outputs'
@@ -371,7 +372,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ toasts: [{ ...t, id }, ...s.toasts].slice(0, 4) }))
     setTimeout(() => {
       get().dismissToast(id)
-    }, 9000)
+    }, 3000)
   },
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 

@@ -92,6 +92,7 @@ func (m *Manager) SyncFromDisk(ctx context.Context) error {
 				m.mu.Lock()
 				m.plugins[spec.ID] = spec
 				m.mu.Unlock()
+				_ = m.ensureTables(ctx, spec)
 			}
 		}
 	}
@@ -173,6 +174,9 @@ func (m *Manager) Approve(ctx context.Context, id string) (*store.HarnessPlugin,
 	m.mu.Lock()
 	m.plugins[id] = spec
 	m.mu.Unlock()
+	if err := m.ensureTables(ctx, spec); err != nil {
+		return nil, err
+	}
 
 	p, err := m.store.GetHarnessPlugin(ctx, id)
 	if m.emit != nil {
@@ -215,11 +219,36 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 	m.mu.Unlock()
 	_ = os.RemoveAll(filepath.Join(m.workspaceDir, "harness", "plugins", id))
 	_ = os.RemoveAll(filepath.Join(m.workspaceDir, "harness", "staging", id))
+	_, _ = m.store.DropPluginTables(ctx, id)
 	err := m.store.DeleteHarnessPlugin(ctx, id)
 	if m.emit != nil {
 		m.emit("harness.updated", map[string]string{"deleted": id})
 	}
 	return err
+}
+
+func (m *Manager) ensureTables(ctx context.Context, spec PluginSpec) error {
+	if len(spec.Tables) == 0 {
+		return nil
+	}
+	defs := make([]store.PluginTableDef, 0, len(spec.Tables))
+	for _, t := range spec.Tables {
+		cols := make([]store.PluginColumnDef, 0, len(t.Columns))
+		for _, c := range t.Columns {
+			cols = append(cols, store.PluginColumnDef{
+				Name:     c.Name,
+				Type:     c.Type,
+				Required: c.Required,
+				Default:  c.Default,
+			})
+		}
+		defs = append(defs, store.PluginTableDef{
+			Name:        t.Name,
+			Description: t.Description,
+			Columns:     cols,
+		})
+	}
+	return m.store.EnsurePluginTables(ctx, spec.ID, defs)
 }
 
 // UpdatePlugin allows post-generation editing & version iteration (with automatic snapshot history).
@@ -286,6 +315,9 @@ func (m *Manager) UpdatePlugin(ctx context.Context, id string, raw json.RawMessa
 		m.mu.Lock()
 		m.plugins[spec.ID] = spec
 		m.mu.Unlock()
+		if err := m.ensureTables(ctx, spec); err != nil {
+			return nil, err
+		}
 	}
 	if m.emit != nil {
 		m.emit("harness.updated", rec)
@@ -377,6 +409,22 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, actionName string,
 			return nil, err
 		}
 		return rec, nil
+	case "table_insert":
+		tbl := action.Table
+		if tbl == "" {
+			tbl = action.Collection
+		}
+		var row map[string]any
+		if err := json.Unmarshal(payload, &row); err != nil {
+			row = map[string]any{}
+		}
+		return m.store.UpsertPluginTableRow(ctx, pluginID, tbl, row)
+	case "table_query":
+		tbl := action.Table
+		if tbl == "" {
+			tbl = action.Collection
+		}
+		return m.store.QueryPluginTableRows(ctx, pluginID, tbl, 100)
 	case "script":
 		if len(action.Command) == 0 {
 			return nil, fmt.Errorf("empty script command")

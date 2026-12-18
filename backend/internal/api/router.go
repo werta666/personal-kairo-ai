@@ -22,6 +22,7 @@ import (
 	"kairo/backend/internal/eino"
 	"kairo/backend/internal/harness"
 	"kairo/backend/internal/store"
+	"kairo/backend/internal/study"
 	"kairo/backend/internal/vault"
 )
 
@@ -39,6 +40,7 @@ type Deps struct {
 	Workflow   *eino.WorkflowEngine
 	Harness    *harness.Manager
 	Agent      *eino.AgentService
+	Study      *study.Service
 	Subscribe  func() (<-chan SSEEventItem, func())
 	Broadcast  func(eventType string, payload any)
 }
@@ -1273,6 +1275,47 @@ func NewRouter(d Deps) http.Handler {
 			}
 			writeJSON(w, 200, out)
 		})
+		r.Get("/harness/plugins/{id}/tables", func(w http.ResponseWriter, r *http.Request) {
+			tables, err := d.Store.ListPluginTables(r.Context(), chi.URLParam(r, "id"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, tables)
+		})
+		r.Get("/harness/plugins/{id}/tables/{table}/rows", func(w http.ResponseWriter, r *http.Request) {
+			rows, err := d.Store.QueryPluginTableRows(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "table"), 200)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, rows)
+		})
+		r.Post("/harness/plugins/{id}/tables/{table}/rows", func(w http.ResponseWriter, r *http.Request) {
+			var row map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&row); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			out, err := d.Store.UpsertPluginTableRow(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "table"), row)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, out)
+		})
+		r.Delete("/harness/plugins/{id}/tables/{table}/rows/{rowID}", func(w http.ResponseWriter, r *http.Request) {
+			rowID, err := uuid.Parse(chi.URLParam(r, "rowID"))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if err := d.Store.DeletePluginTableRow(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "table"), rowID); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		})
 
 		// Workspaces (Read directories & Output directory)
 		r.Get("/workspaces", func(w http.ResponseWriter, r *http.Request) {
@@ -1488,6 +1531,7 @@ func NewRouter(d Deps) http.Handler {
 		})
 
 		d.registerWorkspaceToolsRoutes(r)
+		d.registerStudyRoutes(r)
 	})
 
 	return r

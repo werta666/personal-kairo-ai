@@ -322,6 +322,76 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);`,
+
+		`CREATE TABLE IF NOT EXISTS study_topics (
+			id UUID PRIMARY KEY,
+			title TEXT NOT NULL,
+			mode TEXT NOT NULL DEFAULT 'mixed',
+			scope_text TEXT NOT NULL DEFAULT '',
+			doc_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+			knowledge_tree JSONB NOT NULL DEFAULT '[]'::jsonb,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS study_questions (
+			id UUID PRIMARY KEY,
+			topic_id UUID NOT NULL REFERENCES study_topics(id) ON DELETE CASCADE,
+			node_key TEXT NOT NULL DEFAULT '',
+			q_type TEXT NOT NULL DEFAULT 'single',
+			bloom_level INT NOT NULL DEFAULT 2,
+			is_pretest BOOLEAN NOT NULL DEFAULT false,
+			prompt TEXT NOT NULL,
+			options JSONB NOT NULL DEFAULT '[]'::jsonb,
+			answer TEXT NOT NULL DEFAULT '',
+			rubric TEXT NOT NULL DEFAULT '',
+			explanation TEXT NOT NULL DEFAULT '',
+			source_ref TEXT NOT NULL DEFAULT '',
+			user_answer TEXT NOT NULL DEFAULT '',
+			confidence INT NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'unanswered',
+			score INT NOT NULL DEFAULT 0,
+			error_type TEXT NOT NULL DEFAULT '',
+			error_analysis TEXT NOT NULL DEFAULT '',
+			attempt_count INT NOT NULL DEFAULT 0,
+			parent_question_id UUID,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_study_questions_topic ON study_questions(topic_id, status, created_at);`,
+
+		`CREATE TABLE IF NOT EXISTS study_probes (
+			id UUID PRIMARY KEY,
+			topic_id UUID NOT NULL REFERENCES study_topics(id) ON DELETE CASCADE,
+			question_id UUID REFERENCES study_questions(id) ON DELETE CASCADE,
+			node_key TEXT NOT NULL DEFAULT '',
+			style TEXT NOT NULL DEFAULT 'socratic',
+			messages JSONB NOT NULL DEFAULT '[]'::jsonb,
+			passed BOOLEAN NOT NULL DEFAULT false,
+			feedback TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_study_probes_topic ON study_probes(topic_id, updated_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS study_cards (
+			id UUID PRIMARY KEY,
+			topic_id UUID NOT NULL REFERENCES study_topics(id) ON DELETE CASCADE,
+			node_key TEXT NOT NULL DEFAULT '',
+			card_type TEXT NOT NULL DEFAULT 'qa',
+			front TEXT NOT NULL,
+			back TEXT NOT NULL,
+			hint TEXT NOT NULL DEFAULT '',
+			source_ref TEXT NOT NULL DEFAULT '',
+			ease_factor DOUBLE PRECISION NOT NULL DEFAULT 2.5,
+			interval_days INT NOT NULL DEFAULT 0,
+			repetitions INT NOT NULL DEFAULT 0,
+			lapses INT NOT NULL DEFAULT 0,
+			due_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			last_reviewed_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_study_cards_due ON study_cards(topic_id, due_at);`,
 	}
 
 	for _, stmt := range stmts {

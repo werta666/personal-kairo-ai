@@ -21,6 +21,7 @@ import (
 	"kairo/backend/internal/eino"
 	"kairo/backend/internal/harness"
 	"kairo/backend/internal/store"
+	"kairo/backend/internal/study"
 	"kairo/backend/internal/vault"
 )
 
@@ -40,6 +41,7 @@ type App struct {
 	Automation *automation.Service
 	Harness    *harness.Manager
 	Agent      *eino.AgentService
+	Study      *study.Service
 
 	OnDesktopNotify func(title, body string)
 	Addr            string
@@ -110,6 +112,7 @@ func New(ctx context.Context, cfg config.Config, notify func(title, body string)
 		}
 	})
 	a.Automation = automation.NewService(cfg.WorkspaceDir, st, a.Vault, a.Collector, a.Workflow, a.Calendar, a.Broadcast, a.OnDesktopNotify)
+	a.Study = study.NewService(cfg, st, a.Vault, a.Calendar)
 	a.Calendar.SetExtraJobsProvider(a.Automation.BuildCronJobs)
 	a.Calendar.SetPeriodicTick(a.Automation.PeriodicTick)
 
@@ -160,6 +163,7 @@ func (a *App) StartHTTP() (string, error) {
 		Workflow:   a.Workflow,
 		Harness:    a.Harness,
 		Agent:      a.Agent,
+		Study:      a.Study,
 		Subscribe:  a.Subscribe,
 		Broadcast:  a.Broadcast,
 	})

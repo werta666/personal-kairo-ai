@@ -3,6 +3,7 @@ import {
   PlusCircle,
   CalendarDays,
   BookOpen,
+  GraduationCap,
   Workflow,
   FileOutput,
   Timer,
@@ -73,7 +74,7 @@ export function Sidebar() {
     pushToast,
   } = useAppStore()
 
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const [renamingID, setRenamingID] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
   const [menuState, setMenuState] = useState<{ id: string; x: number; y: number; showMove?: boolean } | null>(null)
@@ -148,6 +149,7 @@ export function Sidebar() {
     { id: 'schedules', label: '定时任务', icon: Timer, badge: enabledSchedulesCount || undefined },
     { id: 'collections', label: '文件收集', icon: FolderCheck, badge: pendingCollectionsCount || undefined },
     { id: 'vault', label: '资料与记忆', icon: BookOpen },
+    { id: 'study', label: 'AI 学习', icon: GraduationCap },
     { id: 'files', label: '文件管理', icon: FolderOpen },
     { id: 'skills', label: '技能编排', icon: Workflow, badge: readySkillsCount || undefined },
     { id: 'outputs', label: '报表产出', icon: FileOutput, badge: outputs.length || undefined },
@@ -344,13 +346,13 @@ export function Sidebar() {
             ) : (
               groupNames.map((gName) => {
                 const groupSessions = chatSessions.filter((c) => (c.group_name || '默认分组') === gName)
-                const isCollapsed = collapsedGroups[gName]
+                const isCollapsed = !expandedGroups[gName]
                 const displayName = gName === '默认分组' ? '默认工作区' : gName
                 return (
                   <div key={gName}>
                     <div className="group flex items-center justify-between rounded-md px-1.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]">
                       <button
-                        onClick={() => setCollapsedGroups({ ...collapsedGroups, [gName]: !isCollapsed })}
+                        onClick={() => setExpandedGroups({ ...expandedGroups, [gName]: isCollapsed })}
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                       >
                         {isCollapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}

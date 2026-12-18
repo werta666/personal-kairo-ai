@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Trash2, Plus, Pencil, Search, ChevronDown, ChevronRight, Check, X, Sparkles } from 'lucide-react'
-import { api, type HarnessPlugin, type PluginRecord, type UIBlock } from '../../lib/api'
+import { Trash2, Plus, Pencil, Search, ChevronDown, ChevronRight, Check, X, Sparkles, Database } from 'lucide-react'
+import { api, type HarnessPlugin, type PluginRecord, type PluginTableInfo, type UIBlock } from '../../lib/api'
 import { useAppStore } from '../../store/useAppStore'
 
 export function SchemaRenderer({ plugin, previewOnly = false }: { plugin: HarnessPlugin; previewOnly?: boolean }) {
@@ -75,6 +75,10 @@ export function SchemaRenderer({ plugin, previewOnly = false }: { plugin: Harnes
           onNotify={(title, body) => pushToast({ title, body, kind: 'success' })}
         />
       ))}
+
+      {!previewOnly && (plugin.manifest?.tables?.length || 0) > 0 && (
+        <PluginTablesDrawer pluginId={plugin.id} />
+      )}
     </div>
   )
 }
@@ -462,7 +466,210 @@ function BlockRenderer({
     )
   }
 
+  if (block.type === 'html_widget') {
+    return (
+      <HTMLWidgetBlock
+        plugin={plugin}
+        block={block}
+        previewOnly={previewOnly}
+        onChanged={onChanged}
+        onNotify={onNotify}
+      />
+    )
+  }
+
   return null
+}
+
+function HTMLWidgetBlock({
+  plugin,
+  block,
+  previewOnly,
+  onChanged,
+  onNotify,
+}: {
+  plugin: HarnessPlugin
+  block: UIBlock
+  previewOnly: boolean
+  onChanged: () => Promise<void>
+  onNotify: (t: string, b: string) => void
+}) {
+  const { theme } = useAppStore()
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const [height, setHeight] = useState(block.height && block.height > 80 ? block.height : 240)
+
+  const srcDoc = useMemo(() => {
+    const cs = typeof window !== 'undefined' ? getComputedStyle(document.documentElement) : null
+    const v = (name: string, fb: string) => (cs?.getPropertyValue(name).trim() || fb)
+    const vars = `
+      :root {
+        --bg-canvas: ${v('--bg-canvas', '#1a1a1d')};
+        --bg-surface: ${v('--bg-surface', '#202024')};
+        --bg-subtle: ${v('--bg-subtle', '#2b2b30')};
+        --text-primary: ${v('--text-primary', '#f2f2f7')};
+        --text-secondary: ${v('--text-secondary', '#8e8e93')};
+        --border-hairline: ${v('--border-hairline', 'rgba(255,255,255,0.08)')};
+        --accent: ${v('--accent', '#4c8dff')};
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 16px; background: transparent; color: var(--text-primary); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    `
+    const bridge = `
+      window.kairo = (() => {
+        let seq = 0;
+        const pending = {};
+        window.addEventListener('message', (e) => {
+          const d = e.data;
+          if (!d || d.type !== 'kairo:resp' || !pending[d.reqId]) return;
+          const { resolve, reject } = pending[d.reqId];
+          delete pending[d.reqId];
+          d.error ? reject(new Error(d.error)) : resolve(d.data);
+        });
+        const call = (op, args) => new Promise((resolve, reject) => {
+          const reqId = ++seq;
+          pending[reqId] = { resolve, reject };
+          parent.postMessage({ type: 'kairo:call', reqId, op, args }, '*');
+        });
+        return {
+          getTable: (table) => call('getTable', { table }),
+          saveRow: (table, row) => call('saveRow', { table, row }),
+          deleteRow: (table, id) => call('deleteRow', { table, id }),
+          getRecords: (collection) => call('getRecords', { collection }),
+          saveRecord: (collection, data, id) => call('saveRecord', { collection, data, id }),
+          notify: (title, body) => parent.postMessage({ type: 'kairo:notify', title, body }, '*'),
+          resize: () => parent.postMessage({ type: 'kairo:resize', height: document.documentElement.scrollHeight }, '*'),
+        };
+      })();
+      window.addEventListener('load', () => setTimeout(() => window.kairo.resize(), 40));
+      new ResizeObserver(() => window.kairo.resize()).observe(document.documentElement);
+    `
+    return `<!doctype html><html><head><meta charset="utf-8"><style>${vars}\n${block.css || ''}</style></head><body>${block.html || ''}<script>${bridge}<\/script></body></html>`
+  }, [block.html, block.css, theme])
+
+  useEffect(() => {
+    const onMsg = async (e: MessageEvent) => {
+      if (e.source !== iframeRef.current?.contentWindow) return
+      const d = e.data
+      if (!d || typeof d !== 'object') return
+      if (d.type === 'kairo:resize' && typeof d.height === 'number' && !block.height) {
+        setHeight(Math.max(120, Math.min(720, Math.ceil(d.height) + 4)))
+        return
+      }
+      if (d.type === 'kairo:notify') {
+        onNotify(d.title || plugin.name, d.body || '')
+        return
+      }
+      if (d.type === 'kairo:call') {
+        const reply = (data: any, error?: string) =>
+          iframeRef.current?.contentWindow?.postMessage({ type: 'kairo:resp', reqId: d.reqId, data, error }, '*')
+        if (previewOnly) {
+          reply([])
+          return
+        }
+        try {
+          let data: any = null
+          if (d.op === 'getTable') data = await api.listPluginTableRows(plugin.id, d.args.table)
+          else if (d.op === 'saveRow') {
+            data = await api.upsertPluginTableRow(plugin.id, d.args.table, d.args.row || {})
+            await onChanged()
+          } else if (d.op === 'deleteRow') {
+            data = await api.deletePluginTableRow(plugin.id, d.args.table, d.args.id)
+            await onChanged()
+          } else if (d.op === 'getRecords') data = await api.listPluginRecords(plugin.id, d.args.collection || 'default')
+          else if (d.op === 'saveRecord') {
+            data = await api.upsertPluginRecord(plugin.id, d.args.collection || 'default', d.args.data || {}, d.args.id)
+            await onChanged()
+          }
+          reply(data)
+        } catch (err: any) {
+          reply(null, err?.message || 'operation failed')
+        }
+      }
+    }
+    window.addEventListener('message', onMsg)
+    return () => window.removeEventListener('message', onMsg)
+  }, [plugin.id, plugin.name, block.height, previewOnly, onChanged, onNotify])
+
+  return (
+    <div className="apple-card overflow-hidden">
+      {block.title && (
+        <div className="border-b border-[var(--border-hairline)] px-4 py-2.5 text-[13px] font-semibold">
+          {block.title}
+        </div>
+      )}
+      <iframe
+        ref={iframeRef}
+        title={block.title || 'HTML Widget'}
+        sandbox="allow-scripts allow-forms"
+        srcDoc={srcDoc}
+        style={{ height }}
+        className="w-full border-0 bg-transparent"
+      />
+    </div>
+  )
+}
+
+function PluginTablesDrawer({ pluginId }: { pluginId: string }) {
+  const [open, setOpen] = useState(false)
+  const [tables, setTables] = useState<PluginTableInfo[]>([])
+  const [activeTbl, setActiveTbl] = useState('')
+  const [rows, setRows] = useState<Record<string, any>[]>([])
+
+  useEffect(() => {
+    if (!open) return
+    void api.listPluginTables(pluginId).then((list) => {
+      setTables(list)
+      if (list.length > 0 && !activeTbl) setActiveTbl(list[0].name)
+    }).catch(() => {})
+  }, [open, pluginId, activeTbl])
+
+  useEffect(() => {
+    if (!open || !activeTbl) return
+    void api.listPluginTableRows(pluginId, activeTbl).then(setRows).catch(() => setRows([]))
+  }, [open, pluginId, activeTbl])
+
+  return (
+    <div className="apple-card overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between px-4 py-3 text-left text-[12.5px] font-medium hover:bg-[var(--bg-subtle)]/40"
+      >
+        <span className="flex items-center gap-2">
+          <Database className="h-3.5 w-3.5 text-[var(--accent)]" />
+          插件专属数据表（卸载插件时自动清理）
+        </span>
+        {open ? <ChevronDown className="h-4 w-4 opacity-60" /> : <ChevronRight className="h-4 w-4 opacity-60" />}
+      </button>
+      {open && (
+        <div className="space-y-3 border-t border-[var(--border-hairline)] p-4 text-[12px]">
+          {tables.length === 0 ? (
+            <div className="text-[var(--text-secondary)]">暂无已建数据表</div>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-1.5">
+                {tables.map((t) => (
+                  <button
+                    key={t.name}
+                    type="button"
+                    onClick={() => setActiveTbl(t.name)}
+                    className={`rounded-lg px-2.5 py-1 ${
+                      activeTbl === t.name ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {t.physical_table} ({t.row_count})
+                  </button>
+                ))}
+              </div>
+              <div className="max-h-56 overflow-auto rounded-xl border border-[var(--border-hairline)] p-2 font-mono text-[11px]">
+                {rows.length === 0 ? '暂无数据行' : JSON.stringify(rows, null, 2)}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function badgeTone(status: string): string {

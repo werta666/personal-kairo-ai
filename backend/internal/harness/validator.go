@@ -8,8 +8,11 @@ import (
 
 var validPluginIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9\-]{1,48}$`)
 
+var validIdentRe = regexp.MustCompile(`^[a-z][a-z0-9_]{1,32}$`)
+
 var allowedPermissions = map[string]bool{
 	"records:rw":     true,
+	"tables:rw":      true,
 	"vault:read":     true,
 	"calendar:write": true,
 	"script:exec":    true,
@@ -21,6 +24,11 @@ var allowedUIBlocks = map[string]bool{
 	"record_form":   true,
 	"markdown_card": true,
 	"action_bar":    true,
+	"html_widget":   true,
+}
+
+var allowedColumnTypes = map[string]bool{
+	"text": true, "int": true, "number": true, "bool": true, "date": true, "timestamptz": true, "json": true,
 }
 
 type QualityReport struct {
@@ -82,6 +90,27 @@ func ValidateWithReport(spec *PluginSpec) QualityReport {
 			if len(blk.Metrics) == 0 {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("UI 块 #%d (kpi_grid) 缺少 metrics 指标", idx+1))
 				rep.Score -= 5
+			}
+		case "html_widget":
+			if strings.TrimSpace(blk.HTML) == "" {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("UI 块 #%d (html_widget) 缺少 html 内容", idx+1))
+				rep.Score -= 10
+			}
+		}
+	}
+	for _, tbl := range spec.Tables {
+		tName := strings.TrimSpace(strings.ToLower(tbl.Name))
+		if !validIdentRe.MatchString(tName) {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("invalid table name %q: use lowercase letters, digits, underscores (2-33 chars)", tbl.Name))
+		}
+		for _, col := range tbl.Columns {
+			cName := strings.TrimSpace(strings.ToLower(col.Name))
+			if !validIdentRe.MatchString(cName) || cName == "id" || cName == "created_at" || cName == "updated_at" {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("invalid column name %q in table %q", col.Name, tbl.Name))
+			}
+			ct := strings.TrimSpace(strings.ToLower(col.Type))
+			if ct != "" && !allowedColumnTypes[ct] {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("unsupported column type %q in %s.%s", col.Type, tbl.Name, col.Name))
 			}
 		}
 	}

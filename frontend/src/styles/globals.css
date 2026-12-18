@@ -291,3 +291,27 @@ body,
   opacity: 1;
   transform: translate(-50%, 0);
 }
+
+/* 3D 翻牌记忆卡片 */
+.study-card-scene {
+  perspective: 1100px;
+}
+.study-card-inner {
+  position: relative;
+  width: 100%;
+  min-height: 215px;
+  transform-style: preserve-3d;
+  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.study-card-flipped {
+  transform: rotateY(180deg);
+}
+.study-card-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.study-card-back {
+  transform: rotateY(180deg);
+}

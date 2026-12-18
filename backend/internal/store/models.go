@@ -449,3 +449,84 @@ type ChatMessage struct {
 	ToolCalls json.RawMessage `json:"tool_calls"`
 	CreatedAt time.Time       `json:"created_at"`
 }
+
+type StudyNode struct {
+	Key        string `json:"key"`
+	Title      string `json:"title"`
+	Summary    string `json:"summary"`
+	Importance int    `json:"importance"`
+	SourceRef  string `json:"source_ref"`
+}
+
+type StudyTopic struct {
+	ID            uuid.UUID   `json:"id"`
+	Title         string      `json:"title"`
+	Mode          string      `json:"mode"` // exam | self | mixed
+	ScopeText     string      `json:"scope_text"`
+	DocIDs        []string    `json:"doc_ids"`
+	KnowledgeTree []StudyNode `json:"knowledge_tree"`
+	CreatedAt     time.Time   `json:"created_at"`
+	UpdatedAt     time.Time   `json:"updated_at"`
+}
+
+type StudyQuestion struct {
+	ID               uuid.UUID  `json:"id"`
+	TopicID          uuid.UUID  `json:"topic_id"`
+	NodeKey          string     `json:"node_key"`
+	QType            string     `json:"q_type"`      // single | multi | judge | blank | short | case
+	BloomLevel       int        `json:"bloom_level"` // 1..4
+	IsPretest        bool       `json:"is_pretest"`
+	Prompt           string     `json:"prompt"`
+	Options          []string   `json:"options"`
+	Answer           string     `json:"answer"`
+	Rubric           string     `json:"rubric"`
+	Explanation      string     `json:"explanation"`
+	SourceRef        string     `json:"source_ref"`
+	UserAnswer       string     `json:"user_answer"`
+	Confidence       int        `json:"confidence"` // 0..3
+	Status           string     `json:"status"`     // unanswered | correct | wrong
+	Score            int        `json:"score"`      // 0..100
+	ErrorType        string     `json:"error_type"` // concept | memory | careless | transfer
+	ErrorAnalysis    string     `json:"error_analysis"`
+	AttemptCount     int        `json:"attempt_count"`
+	ParentQuestionID *uuid.UUID `json:"parent_question_id,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+type StudyProbeMessage struct {
+	Role      string    `json:"role"` // assistant | user
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type StudyProbe struct {
+	ID         uuid.UUID           `json:"id"`
+	TopicID    uuid.UUID           `json:"topic_id"`
+	QuestionID *uuid.UUID          `json:"question_id,omitempty"`
+	NodeKey    string              `json:"node_key"`
+	Style      string              `json:"style"` // variant | socratic | feynman
+	Messages   []StudyProbeMessage `json:"messages"`
+	Passed     bool                `json:"passed"`
+	Feedback   string              `json:"feedback"`
+	CreatedAt  time.Time           `json:"created_at"`
+	UpdatedAt  time.Time           `json:"updated_at"`
+}
+
+type StudyCard struct {
+	ID             uuid.UUID  `json:"id"`
+	TopicID        uuid.UUID  `json:"topic_id"`
+	NodeKey        string     `json:"node_key"`
+	CardType       string     `json:"card_type"` // qa | cloze | contrast
+	Front          string     `json:"front"`
+	Back           string     `json:"back"`
+	Hint           string     `json:"hint"`
+	SourceRef      string     `json:"source_ref"`
+	EaseFactor     float64    `json:"ease_factor"`
+	IntervalDays   int        `json:"interval_days"`
+	Repetitions    int        `json:"repetitions"`
+	Lapses         int        `json:"lapses"`
+	DueAt          time.Time  `json:"due_at"`
+	LastReviewedAt *time.Time `json:"last_reviewed_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}

@@ -47,6 +47,7 @@ import { formatTokenCompact } from '../../lib/tokenUnits'
 import { ReasoningSlider } from '../../components/ReasoningSlider'
 import { AgentObservabilityPanel, AgentTelemetryBar, type ObsTab } from './AgentObservability'
 import { WorkspaceInspector } from './WorkspaceInspector'
+import { QilinDotBackdrop } from './QilinDotBackdrop'
 import { OutputFileCard, UserAttachmentCards, parseUserMessageContent } from './ChatCards'
 import { OutputPreviewModal } from './OutputPreviewModal'
 import { SourcePreviewModal } from './SourcePreviewModal'
@@ -1276,9 +1277,10 @@ export function ChatHomeView() {
         </button>
 
         {isEmpty ? (
-          <div className="flex flex-1 flex-col items-center justify-center px-6 pb-8">
+          <div className="relative flex flex-1 flex-col items-center justify-center overflow-hidden px-6 pb-8">
+            <QilinDotBackdrop />
             {/* Pure clean white large 一言 Hero (centered, no extra title) */}
-            <div className="mb-9 flex w-full flex-col items-center px-6 text-center">
+            <div className="relative z-10 mb-9 flex w-full flex-col items-center px-6 text-center">
               <button
                 type="button"
                 onClick={nextQuote}
@@ -1290,9 +1292,11 @@ export function ChatHomeView() {
               </button>
             </div>
 
-            {composerBlock}
+            <div className="relative z-10 flex w-full flex-col items-center">
+              {composerBlock}
+            </div>
 
-            <div className="mt-5 flex flex-wrap justify-center gap-2">
+            <div className="relative z-10 mt-5 flex flex-wrap justify-center gap-2">
               {[
                 '查一下知识库里的复盘规范',
                 '提醒我明天上午 10 点核对周报',

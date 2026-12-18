@@ -1181,7 +1181,7 @@ func shortRunes(s string, max int) string {
 
 const createModeGuide = `【当前对话模式：创造模式（Plugin & Skill Studio）】
 你正在直接通过对话为用户构建或更新 Kairo 的功能模块（Harness Plugin）与自动化技能（Skill）。
-- 创建插件模块：调用 propose_harness_plugin，plugin_json 必须包含规范的 id（小写短横线）、name、description、icon、version（如 "1.0.0"）、sidebar_entry: true，以及 ui_schema（包含 view_type: "table_form"|"cards"|"timeline"|"dashboard"、columns[]、fields[]）和 actions[]（record_upsert 等）。
+- 创建插件模块：调用 propose_harness_plugin，plugin_json 必须包含规范的 id（小写短横线）、name、description、icon、version（如 "1.0.0"）、sidebar_entry: true、permissions（如 ["tables:rw","records:rw"]）、tables（可选，定义专属 PostgreSQL 数据表：[{name,description,columns:[{name,type:"text|int|number|bool|date|timestamptz|json"}]}]，卸载模块时会自动清理数据表）、ui_schema（支持 kpi_grid / record_form / data_table / markdown_card / action_bar / html_widget；其中 html_widget 支持嵌套自定义 html 与 css 样式，并可通过 window.kairo.getTable(table) / saveRow(table, row) / deleteRow(table, id) / notify(title, body) 直接读写专属数据表）以及 actions[]。
 - 修改已有插件：先用 list_harness_plugins 确认 id，再调用 update_harness_plugin。
 - 创建/更新技能：调用 create_or_update_skill，定义 slots 文件槽位与明确的 skill_md 指令。
 - 创建后向用户简要说明效果，提示其可直接在聊天卡片点击「批准并启用」或「立即查看」。`

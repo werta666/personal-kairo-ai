@@ -38,6 +38,7 @@ export function HarnessStudioView() {
       version: p.version,
       sidebar_entry: p.sidebar_entry,
       permissions: p.manifest?.permissions || [],
+      tables: p.manifest?.tables || [],
       ui_schema: p.ui_schema || [],
       actions: p.manifest?.actions || [],
     }
@@ -103,6 +104,7 @@ export function HarnessStudioView() {
             version: updated.version,
             sidebar_entry: updated.sidebar_entry,
             permissions: updated.manifest?.permissions || [],
+            tables: updated.manifest?.tables || [],
             ui_schema: updated.ui_schema || [],
             actions: updated.manifest?.actions || [],
           },
@@ -126,8 +128,28 @@ export function HarnessStudioView() {
       icon: 'Receipt',
       version: '1.0.0',
       sidebar_entry: true,
-      permissions: ['records:rw'],
+      permissions: ['records:rw', 'tables:rw'],
+      tables: [
+        {
+          name: 'expenses',
+          description: '差旅与票据独立数据表',
+          columns: [
+            { name: 'item', type: 'text', required: true },
+            { name: 'amount', type: 'number', required: true },
+            { name: 'date', type: 'date' },
+            { name: 'status', type: 'text' },
+          ],
+        },
+      ],
       ui_schema: [
+        {
+          type: 'html_widget',
+          title: '预算仪表盘（HTML + CSS 嵌套组件）',
+          table: 'expenses',
+          height: 155,
+          css: `.wrap{display:flex;gap:12px;align-items:center;justify-content:space-between}.card{flex:1;padding:12px 14px;border-radius:12px;background:var(--bg-subtle);border:1px solid var(--border-hairline)}.num{font-size:22px;font-weight:700;color:var(--accent);margin-top:4px}.bar{height:8px;border-radius:99px;background:rgba(128,128,128,.2);overflow:hidden;margin-top:8px}.fill{height:100%;background:linear-gradient(90deg,var(--accent),#34d399);transition:width .4s}`,
+          html: `<div class="wrap"><div class="card"><div>专属数据表记录数</div><div class="num" id="cnt">0</div></div><div class="card"><div>月度预算使用率 (上限 ¥5000)</div><div class="num" id="pct">0%</div><div class="bar"><div class="fill" id="bar" style="width:0%"></div></div></div></div><script>(async()=>{try{const rows=await kairo.getTable('expenses');const sum=rows.reduce((a,r)=>a+Number(r.amount||0),0);const p=Math.min(100,Math.round(sum/50));document.getElementById('cnt').textContent=rows.length+' 条';document.getElementById('pct').textContent='¥'+sum+' ('+p+'%)';document.getElementById('bar').style.width=p+'%';}catch{}})()</script>`,
+        },
         {
           type: 'kpi_grid',
           title: '报销汇总',
@@ -195,7 +217,7 @@ export function HarnessStudioView() {
         <button
           onClick={() => {
             const q = promptInput.trim() || '帮我设计并用 propose_harness_plugin 创建一个「项目里程碑追踪」模块入口'
-            askAI(`请调用 propose_harness_plugin 工具为 Kairo 创建一个可扩展模块：${q}`)
+            askAI(`请切换并调用 propose_harness_plugin 工具为 Kairo 创建一个可扩展模块（可结合 tables 专属数据表与 html_widget 嵌套 HTML/CSS 交互组件）：${q}`)
             setPromptInput('')
           }}
           className="apple-btn-primary shrink-0 px-4 py-2 text-[13px]"
@@ -346,7 +368,9 @@ export function HarnessStudioView() {
                   onClick={async () => {
                     await api.deleteHarness(p.id)
                     await refreshHarness()
+                    pushToast({ title: '已删除扩展模块', body: '模块文件与专属数据表已一并清理', kind: 'info' })
                   }}
+                  title="删除模块及其专属数据表"
                   className="apple-btn-secondary px-3 py-1.5 text-[12px]"
                 >
                   拒绝
@@ -384,6 +408,11 @@ export function HarnessStudioView() {
                   <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] tabular-nums">
                     v{p.version}
                   </span>
+                  {(p.manifest?.tables?.length || 0) > 0 && (
+                    <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                      {p.manifest.tables!.length} 张专属表
+                    </span>
+                  )}
                   <span
                     className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                       p.status === 'active'
@@ -416,7 +445,9 @@ export function HarnessStudioView() {
                   onClick={async () => {
                     await api.deleteHarness(p.id)
                     await refreshHarness()
+                    pushToast({ title: '已删除扩展模块', body: '模块文件与专属数据表已一并清理', kind: 'info' })
                   }}
+                  title="删除模块及其专属数据表"
                   className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-red-500"
                 >
                   <Trash2 className="h-4 w-4" />

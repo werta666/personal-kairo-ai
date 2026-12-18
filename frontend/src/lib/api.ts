@@ -416,11 +416,28 @@ export interface OutputRecord {
   created_at: string
 }
 
+export interface PluginTableSpec {
+  name: string
+  description?: string
+  columns: { name: string; type: string; required?: boolean; default?: string }[]
+}
+
+export interface PluginTableInfo {
+  name: string
+  physical_table: string
+  row_count: number
+  columns: string[]
+}
+
 export interface UIBlock {
-  type: 'kpi_grid' | 'data_table' | 'record_form' | 'markdown_card' | 'action_bar'
+  type: 'kpi_grid' | 'data_table' | 'record_form' | 'markdown_card' | 'action_bar' | 'html_widget'
   title: string
   collection?: string
+  table?: string
   content?: string
+  html?: string
+  css?: string
+  height?: number
   metrics?: { label: string; field?: string; agg?: string; equals?: string; value?: string; tone?: string }[]
   columns?: { key: string; label: string; type?: string }[]
   fields?: { key: string; label: string; type: string; required?: boolean; options?: string[] }[]
@@ -435,7 +452,11 @@ export interface HarnessPlugin {
   version: string
   status: 'staging' | 'active' | 'disabled'
   sidebar_entry: boolean
-  manifest: { permissions?: string[]; actions?: { name: string; description: string; type: string; collection?: string }[] }
+  manifest: {
+    permissions?: string[]
+    tables?: PluginTableSpec[]
+    actions?: { name: string; description: string; type: string; collection?: string; table?: string }[]
+  }
   ui_schema: UIBlock[]
   installed_at: string
 }
@@ -803,6 +824,16 @@ export const api = {
     }),
   deletePluginRecord: (id: string, recordID: string) =>
     req<{ ok: boolean }>(`/harness/plugins/${id}/records/${recordID}`, { method: 'DELETE' }),
+  listPluginTables: (id: string) => req<PluginTableInfo[]>(`/harness/plugins/${id}/tables`),
+  listPluginTableRows: (id: string, table: string) =>
+    req<Record<string, any>[]>(`/harness/plugins/${id}/tables/${encodeURIComponent(table)}/rows`),
+  upsertPluginTableRow: (id: string, table: string, row: Record<string, any>) =>
+    req<Record<string, any>>(`/harness/plugins/${id}/tables/${encodeURIComponent(table)}/rows`, {
+      method: 'POST',
+      body: JSON.stringify(row),
+    }),
+  deletePluginTableRow: (id: string, table: string, rowID: string) =>
+    req<{ ok: boolean }>(`/harness/plugins/${id}/tables/${encodeURIComponent(table)}/rows/${rowID}`, { method: 'DELETE' }),
   invokePluginAction: (id: string, action: string, payload: Record<string, any>) =>
     req<any>(`/harness/plugins/${id}/actions/${action}`, { method: 'POST', body: JSON.stringify(payload) }),
 
@@ -969,4 +1000,194 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ workspace_id, branch }),
     }),
+
+  // --- AI Study Module ---
+  studyListTopics: () => req<StudyTopic[]>('/study/topics'),
+  studyCreateTopic: (payload: { title: string; mode: StudyMode; scope_text?: string; doc_ids?: string[] }) =>
+    req<StudyTopic>('/study/topics', { method: 'POST', body: JSON.stringify(payload) }),
+  studyUpdateTopic: (
+    id: string,
+    payload: { title?: string; mode?: StudyMode; scope_text?: string; doc_ids?: string[]; knowledge_tree?: StudyNode[] },
+  ) => req<StudyTopic>(`/study/topics/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  studyDeleteTopic: (id: string) => req<{ ok: boolean }>(`/study/topics/${id}`, { method: 'DELETE' }),
+  studyUploadDoc: (topicId: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<{ topic: StudyTopic; document: DocumentItem }>(`/study/topics/${topicId}/upload`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  studyParseTree: (topicId: string) => req<StudyTopic>(`/study/topics/${topicId}/parse`, { method: 'POST' }),
+  studyListQuestions: (topicId: string, status = '', nodeKey = '') =>
+    req<StudyQuestion[]>(
+      `/study/topics/${topicId}/questions?status=${encodeURIComponent(status)}&node_key=${encodeURIComponent(nodeKey)}`,
+    ),
+  studyGenerateQuestions: (
+    topicId: string,
+    payload: { node_keys?: string[]; count?: number; mode?: StudyMode; pretest?: boolean },
+  ) => req<StudyQuestion[]>(`/study/topics/${topicId}/questions/generate`, { method: 'POST', body: JSON.stringify(payload) }),
+  studySubmitAnswer: (questionId: string, user_answer: string, confidence: number) =>
+    req<{ question: StudyQuestion; high_risk_blindspot: boolean }>(`/study/questions/${questionId}/answer`, {
+      method: 'POST',
+      body: JSON.stringify({ user_answer, confidence }),
+    }),
+  studyDeleteQuestion: (questionId: string) => req<{ ok: boolean }>(`/study/questions/${questionId}`, { method: 'DELETE' }),
+  studyListProbes: (topicId: string, questionId = '') =>
+    req<StudyProbe[]>(
+      `/study/topics/${topicId}/probes${questionId ? `?question_id=${encodeURIComponent(questionId)}` : ''}`,
+    ),
+  studyStartProbe: (questionId: string, style: StudyProbeStyle) =>
+    req<{ probe: StudyProbe; variant_question?: StudyQuestion }>(`/study/questions/${questionId}/probe`, {
+      method: 'POST',
+      body: JSON.stringify({ style }),
+    }),
+  studyReplyProbe: (probeId: string, message: string) =>
+    req<StudyProbe>(`/study/probes/${probeId}/reply`, { method: 'POST', body: JSON.stringify({ message }) }),
+  studyListCards: (topicId: string, dueOnly = false) =>
+    req<StudyCard[]>(`/study/topics/${topicId}/cards${dueOnly ? '?due_only=true' : ''}`),
+  studyGenerateCards: (
+    topicId: string,
+    payload: { question_ids?: string[]; node_keys?: string[]; count?: number },
+  ) => req<StudyCard[]>(`/study/topics/${topicId}/cards/generate`, { method: 'POST', body: JSON.stringify(payload) }),
+  studyCreateCard: (
+    topicId: string,
+    payload: { node_key?: string; card_type?: 'qa' | 'cloze' | 'contrast'; front: string; back: string; hint?: string; source_ref?: string },
+  ) => req<StudyCard>(`/study/topics/${topicId}/cards`, { method: 'POST', body: JSON.stringify(payload) }),
+  studyReviewCard: (cardId: string, rating: 1 | 2 | 3 | 4) =>
+    req<StudyCard>(`/study/cards/${cardId}/review`, { method: 'POST', body: JSON.stringify({ rating }) }),
+  studyDeleteCard: (cardId: string) => req<{ ok: boolean }>(`/study/cards/${cardId}`, { method: 'DELETE' }),
+  studyGetProgress: (topicId: string) => req<StudyProgress>(`/study/topics/${topicId}/progress`),
+  studyScheduleReminder: (topicId: string, remind_time: string) =>
+    req<{ id: string; title: string; cron_expr: string }>(`/study/topics/${topicId}/reminder`, {
+      method: 'POST',
+      body: JSON.stringify({ remind_time }),
+    }),
+}
+
+export type StudyMode = 'exam' | 'self' | 'mixed'
+export type StudyProbeStyle = 'variant' | 'socratic' | 'feynman'
+
+export interface StudyNode {
+  key: string
+  title: string
+  summary: string
+  importance: number
+  source_ref: string
+}
+
+export interface StudyTopic {
+  id: string
+  title: string
+  mode: StudyMode
+  scope_text: string
+  doc_ids: string[]
+  knowledge_tree: StudyNode[]
+  created_at: string
+  updated_at: string
+}
+
+export interface StudyQuestion {
+  id: string
+  topic_id: string
+  node_key: string
+  q_type: 'single' | 'multi' | 'judge' | 'blank' | 'short' | 'case'
+  bloom_level: number
+  is_pretest: boolean
+  prompt: string
+  options: string[]
+  answer: string
+  rubric: string
+  explanation: string
+  source_ref: string
+  user_answer: string
+  confidence: number
+  status: 'unanswered' | 'correct' | 'wrong'
+  score: number
+  error_type: '' | 'concept' | 'memory' | 'careless' | 'transfer'
+  error_analysis: string
+  attempt_count: number
+  parent_question_id?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface StudyProbeMessage {
+  role: 'assistant' | 'user'
+  content: string
+  created_at: string
+}
+
+export interface StudyProbe {
+  id: string
+  topic_id: string
+  question_id?: string
+  node_key: string
+  style: StudyProbeStyle
+  messages: StudyProbeMessage[]
+  passed: boolean
+  feedback: string
+  created_at: string
+  updated_at: string
+}
+
+export interface StudyCard {
+  id: string
+  topic_id: string
+  node_key: string
+  card_type: 'qa' | 'cloze' | 'contrast'
+  front: string
+  back: string
+  hint: string
+  source_ref: string
+  ease_factor: number
+  interval_days: number
+  repetitions: number
+  lapses: number
+  due_at: string
+  last_reviewed_at?: string
+  created_at: string
+}
+
+export interface StudyNodeProgress {
+  node_key: string
+  title: string
+  summary: string
+  importance: number
+  question_count: number
+  answered_count: number
+  correct_count: number
+  wrong_count: number
+  blindspot_count: number
+  probes_passed: number
+  due_cards: number
+  mastered_cards: number
+  mastery_pct: number
+  status: 'unstarted' | 'weak' | 'learning' | 'mastered'
+}
+
+export interface StudyProgress {
+  topic_id: string
+  total_questions: number
+  answered: number
+  correct: number
+  wrong: number
+  accuracy_pct: number
+  high_risk_blindspots: number
+  probes_total: number
+  probes_passed: number
+  total_cards: number
+  due_cards: number
+  mastered_cards: number
+  overall_mastery_pct: number
+  nodes: StudyNodeProgress[]
+  bloom_stats: { level: number; total: number; correct: number }[]
+  interleaved_queue: {
+    kind: 'question' | 'card'
+    id: string
+    node_key: string
+    reason: string
+    prompt: string
+    bloom_level?: number
+  }[]
 }
