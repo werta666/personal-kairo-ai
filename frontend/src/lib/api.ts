@@ -57,6 +57,32 @@ export interface AppSettings {
   theme: string
   workspace_dir: string
   system_prompt: string
+  search_enabled: boolean
+  search_engine: string
+  search_auto_intent: boolean
+  search_searxng_url: string
+  search_tavily_key: string
+  search_exa_key: string
+  search_you_key: string
+}
+
+export interface WebSearchResultItem {
+  title: string
+  url: string
+  snippet: string
+  engine: string
+}
+
+export interface WebSearchTestResponse {
+  ok: boolean
+  query?: string
+  engine_used?: string
+  intent?: string
+  results?: WebSearchResultItem[]
+  attempted?: string[]
+  fallback_note?: string
+  error?: string
+  duration_ms: number
 }
 
 export interface SystemPromptPreview {
@@ -643,6 +669,14 @@ export const api = {
   getSettings: () => req<AppSettings>('/settings'),
   saveSettings: (s: AppSettings) => req<AppSettings>('/settings', { method: 'PUT', body: JSON.stringify(s) }),
   getSystemPrompt: () => req<SystemPromptPreview>('/system-prompt'),
+  testWebSearch: (payload: {
+    query: string
+    engine: string
+    searxng_url?: string
+    tavily_key?: string
+    exa_key?: string
+    you_key?: string
+  }) => req<WebSearchTestResponse>('/search/test', { method: 'POST', body: JSON.stringify(payload) }),
 
   listProviders: () => req<LLMProvider[]>('/providers'),
   saveProvider: (p: Partial<LLMProvider>) =>

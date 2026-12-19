@@ -19,6 +19,14 @@ type AppSettings struct {
 	WorkspaceDir       string `json:"workspace_dir"`
 	// SystemPrompt 用户自定义系统提示词，每轮会追加注入在内置提示词之后。
 	SystemPrompt string `json:"system_prompt"`
+	// 免费联网搜索引擎配置（基于 DDDMUC/dsh-free-search）。
+	SearchEnabled    bool   `json:"search_enabled"`
+	SearchEngine     string `json:"search_engine"` // auto | bing | ddg-lite | anysearch | searxng | tavily | exa | you
+	SearchAutoIntent bool   `json:"search_auto_intent"`
+	SearchSearxngURL string `json:"search_searxng_url"`
+	SearchTavilyKey  string `json:"search_tavily_key"`
+	SearchExaKey     string `json:"search_exa_key"`
+	SearchYouKey     string `json:"search_you_key"`
 }
 
 // ReasoningLevel maps a UI tier label to the raw API parameter value.

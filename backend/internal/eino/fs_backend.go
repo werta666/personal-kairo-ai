@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/adk/filesystem"
@@ -18,6 +19,11 @@ import (
 
 // WorkspaceFS implements Eino adk/filesystem.Backend strictly sandboxed inside workspaceDir
 // plus optional user-configured readRoots and outputRoot.
+type readSig struct {
+	size    int64
+	modUnix int64
+}
+
 type WorkspaceFS struct {
 	root       string
 	readRoots  []string
@@ -26,6 +32,43 @@ type WorkspaceFS struct {
 	writeReadRoots bool
 	// onOutputFile 在 Agent 通过 write_file/edit_file 成功写入产出目录时回调，用于登记产物卡片。
 	onOutputFile func(absPath string)
+
+	readMu    sync.Mutex
+	readCache map[string]readSig
+}
+
+// CheckReadDedup tracks large read spans per turn so unchanged slices aren't re-injected verbatim.
+func (w *WorkspaceFS) CheckReadDedup(absPath string, startLine, limit, contentLen int) bool {
+	if contentLen < 1536 {
+		return false
+	}
+	info, err := os.Stat(absPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	sig := readSig{size: info.Size(), modUnix: info.ModTime().UnixNano()}
+	key := fmt.Sprintf("%s|%d|%d", filepath.Clean(absPath), startLine, limit)
+	w.readMu.Lock()
+	defer w.readMu.Unlock()
+	if w.readCache == nil {
+		w.readCache = map[string]readSig{}
+	}
+	if prev, ok := w.readCache[key]; ok && prev == sig {
+		return true
+	}
+	w.readCache[key] = sig
+	return false
+}
+
+func (w *WorkspaceFS) invalidateReadPath(absPath string) {
+	prefix := filepath.Clean(absPath) + "|"
+	w.readMu.Lock()
+	for k := range w.readCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.readCache, k)
+		}
+	}
+	w.readMu.Unlock()
 }
 
 // SetOutputFileHook 设置产出目录写入回调。只有写入 outputRoot 内部的文件才会触发。
@@ -198,8 +241,14 @@ func (w *WorkspaceFS) Read(_ context.Context, req *filesystem.ReadRequest) (*fil
 	if req.Limit > 0 && start+req.Limit < end {
 		end = start + req.Limit
 	}
+	content := strings.Join(lines[start:end], "\n")
+	if w.CheckReadDedup(p, req.Offset, req.Limit, len(content)) {
+		return &filesystem.FileContent{
+			Content: fmt.Sprintf("[去重引用] 本轮已读取过 %s 的相同片段（行偏移 %d，文件未修改），请直接参考前文读取内容。", req.FilePath, req.Offset),
+		}, nil
+	}
 	return &filesystem.FileContent{
-		Content: strings.Join(lines[start:end], "\n"),
+		Content: content,
 	}, nil
 }
 
@@ -307,6 +356,7 @@ func (w *WorkspaceFS) Write(_ context.Context, req *filesystem.WriteRequest) err
 	if err := os.WriteFile(p, []byte(req.Content), 0o644); err != nil {
 		return err
 	}
+	w.invalidateReadPath(p)
 	w.notifyOutputFile(p)
 	return nil
 }
@@ -333,6 +383,7 @@ func (w *WorkspaceFS) Edit(_ context.Context, req *filesystem.EditRequest) error
 	if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
 		return err
 	}
+	w.invalidateReadPath(p)
 	w.notifyOutputFile(p)
 	return nil
 }

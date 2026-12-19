@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/cloudwego/eino/compose"
@@ -44,6 +45,7 @@ func PermissionLabel(p string) string {
 // Tools that only read state; always allowed.
 var readOnlyTools = map[string]bool{
 	"search_vault":         true,
+	"web_search":           true,
 	"list_workspace_files": true,
 	"read_document":        true,
 	"list_harness_plugins": true,
@@ -83,21 +85,55 @@ func checkToolPermission(mode, name, args string) (bool, string) {
 // Denied calls and recoverable tool errors (such as out-of-workspace path probes)
 // return a readable tool result instead of crashing the agent run with NodeRunError.
 func PermissionMiddleware(mode string) compose.ToolMiddleware {
+	var mu sync.Mutex
+	consecErrors := map[string]int{}
+	sameArgErrors := map[string]int{}
+
 	return compose.ToolMiddleware{
 		Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
 			return func(ctx context.Context, in *compose.ToolInput) (*compose.ToolOutput, error) {
 				if ok, reason := checkToolPermission(mode, in.Name, in.Arguments); !ok {
 					return &compose.ToolOutput{Result: reason}, nil
 				}
+				argKey := in.Name + "|" + strings.TrimSpace(in.Arguments)
+				mu.Lock()
+				if consecErrors[in.Name] >= 3 || sameArgErrors[argKey] >= 2 {
+					mu.Unlock()
+					b, _ := json.Marshal(map[string]any{
+						"ok":           false,
+						"circuit_open": true,
+						"tool":         in.Name,
+						"error":        "工具连续失败已触发防死循环熔断",
+						"hint":         "该工具已连续多次失败。请停止重复调用，直接向用户说明具体阻塞原因或改用其他方法。",
+					})
+					return &compose.ToolOutput{Result: string(b)}, nil
+				}
+				mu.Unlock()
+
 				out, err := next(ctx, in)
 				if err != nil && ctx.Err() == nil {
+					mu.Lock()
+					consecErrors[in.Name]++
+					sameArgErrors[argKey]++
+					hits := consecErrors[in.Name]
+					mu.Unlock()
+					hint := "请检查路径并改用当前工作区内的相对路径，或调用 list_workspace_files / search_vault。"
+					if hits >= 3 {
+						hint = "该工具已连续失败 3 次，后续同类调用将被熔断；请换策略或直接告知用户原因。"
+					}
 					b, _ := json.Marshal(map[string]any{
 						"ok":    false,
 						"tool":  in.Name,
 						"error": err.Error(),
-						"hint":  "请检查路径并改用当前工作区内的相对路径，或调用 list_workspace_files / search_vault。",
+						"hint":  hint,
 					})
 					return &compose.ToolOutput{Result: string(b)}, nil
+				}
+				if err == nil {
+					mu.Lock()
+					consecErrors[in.Name] = 0
+					delete(sameArgErrors, argKey)
+					mu.Unlock()
 				}
 				if err == nil && out != nil && len(out.Result) > MaxToolOutputBytes {
 					folded, _ := truncateHeadTailUTF8(out.Result, MaxToolOutputBytes)

@@ -46,4 +46,31 @@ func TestValidateSpecWithHTMLWidgetAndTables(t *testing.T) {
 	if err := ValidateSpec(bad); err == nil {
 		t.Fatalf("expected validation error for unsafe table/column identifiers")
 	}
+
+	escapeHTML := &PluginSpec{
+		ID:   "evil-widget",
+		Name: "evil",
+		UISchema: []UIBlock{{
+			Type:  "html_widget",
+			Title: "x",
+			HTML:  `<script>parent.document.body.innerHTML=''</script>`,
+		}},
+	}
+	if err := ValidateSpec(escapeHTML); err == nil {
+		t.Fatalf("expected validation error for parent.document escape in html_widget")
+	}
+
+	warnHTML := &PluginSpec{
+		ID:   "warn-widget",
+		Name: "warn",
+		UISchema: []UIBlock{{
+			Type:  "html_widget",
+			Title: "w",
+			HTML:  `<script>eval('1+1')</script>`,
+		}},
+	}
+	rep := ValidateWithReport(warnHTML)
+	if len(rep.Errors) > 0 || len(rep.Warnings) == 0 || rep.Score >= 100 {
+		t.Fatalf("expected warning & score deduction for eval(), got %+v", rep)
+	}
 }

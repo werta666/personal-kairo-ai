@@ -1,24 +1,53 @@
-import { Component, useEffect, type ErrorInfo, type ReactNode } from 'react'
+import { Component, Suspense, lazy, useEffect, type ErrorInfo, type ReactNode } from 'react'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { CommandPalette } from './components/CommandPalette'
 import { DropZonePill } from './components/DropZonePill'
 import { ToastBanner } from './components/ToastBanner'
-import { SettingsModal } from './components/SettingsModal'
 import { WorkspacePickerModal } from './components/WorkspacePickerModal'
 import { InteractionModal } from './components/InteractionModal'
 import { ChatHomeView } from './features/chat/ChatHomeView'
-import { CalendarView } from './features/calendar/CalendarView'
-import { SchedulesView } from './features/schedules/SchedulesView'
-import { CollectionsView } from './features/collections/CollectionsView'
-import { VaultView } from './features/vault/VaultView'
-import { StudyView } from './features/study/StudyView'
-import { FilesView } from './features/files/FilesView'
-import { SkillsView } from './features/skills/SkillsView'
-import { OutputsView } from './features/outputs/OutputsView'
-import { HarnessStudioView } from './features/harness/HarnessStudioView'
-import { SchemaRenderer } from './features/harness/SchemaRenderer'
 import { useAppStore } from './store/useAppStore'
+
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+)
+const CalendarView = lazy(() =>
+  import('./features/calendar/CalendarView').then((m) => ({ default: m.CalendarView })),
+)
+const SchedulesView = lazy(() =>
+  import('./features/schedules/SchedulesView').then((m) => ({ default: m.SchedulesView })),
+)
+const CollectionsView = lazy(() =>
+  import('./features/collections/CollectionsView').then((m) => ({ default: m.CollectionsView })),
+)
+const VaultView = lazy(() =>
+  import('./features/vault/VaultView').then((m) => ({ default: m.VaultView })),
+)
+const StudyView = lazy(() =>
+  import('./features/study/StudyView').then((m) => ({ default: m.StudyView })),
+)
+const FilesView = lazy(() =>
+  import('./features/files/FilesView').then((m) => ({ default: m.FilesView })),
+)
+const SkillsView = lazy(() =>
+  import('./features/skills/SkillsView').then((m) => ({ default: m.SkillsView })),
+)
+const OutputsView = lazy(() =>
+  import('./features/outputs/OutputsView').then((m) => ({ default: m.OutputsView })),
+)
+const HarnessStudioView = lazy(() =>
+  import('./features/harness/HarnessStudioView').then((m) => ({ default: m.HarnessStudioView })),
+)
+const SchemaRenderer = lazy(() =>
+  import('./features/harness/SchemaRenderer').then((m) => ({ default: m.SchemaRenderer })),
+)
+
+const ModuleFallback = (
+  <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-secondary)]">
+    加载模块中...
+  </div>
+)
 
 class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state = { error: null as Error | null }
@@ -54,7 +83,8 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
 }
 
 export function App() {
-  const { activeNav, sidebarCollapsed, plugins, backendReady, backendError, bootstrap, connectSSE } = useAppStore()
+  const { activeNav, sidebarCollapsed, plugins, backendReady, backendError, settingsOpen, bootstrap, connectSSE } =
+    useAppStore()
 
   useEffect(() => {
     let closeSSE: (() => void) | undefined
@@ -93,7 +123,7 @@ export function App() {
               </button>
             </div>
           ) : (
-            <>
+            <Suspense fallback={ModuleFallback}>
               {activeNav === 'chat' && <ChatHomeView />}
               {activeNav === 'calendar' && <CalendarView />}
               {activeNav === 'schedules' && <SchedulesView />}
@@ -105,7 +135,7 @@ export function App() {
               {activeNav === 'outputs' && <OutputsView />}
               {activeNav === 'harness-studio' && <HarnessStudioView />}
               {activePlugin && <SchemaRenderer plugin={activePlugin} />}
-            </>
+            </Suspense>
           )}
         </main>
       </div>
@@ -113,7 +143,11 @@ export function App() {
       <DropZonePill />
       <ToastBanner />
       <CommandPalette />
-      <SettingsModal />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal />
+        </Suspense>
+      )}
       <WorkspacePickerModal />
       <InteractionModal />
     </div>

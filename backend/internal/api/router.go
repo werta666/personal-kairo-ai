@@ -24,6 +24,7 @@ import (
 	"kairo/backend/internal/store"
 	"kairo/backend/internal/study"
 	"kairo/backend/internal/vault"
+	"kairo/backend/internal/websearch"
 )
 
 type SSEEvent interface {
@@ -80,6 +81,55 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			writeJSON(w, 200, in)
+		})
+
+		// Test free web search engines (dsh-free-search adapters)
+		r.Post("/search/test", func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Query      string `json:"query"`
+				Engine     string `json:"engine"`
+				SearxngURL string `json:"searxng_url"`
+				TavilyKey  string `json:"tavily_key"`
+				ExaKey     string `json:"exa_key"`
+				YouKey     string `json:"you_key"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			q := strings.TrimSpace(in.Query)
+			if q == "" {
+				q = "DeepSeek Harness 最新动态"
+			}
+			t0 := time.Now()
+			res, err := websearch.Search(r.Context(), websearch.SearchConfig{
+				Enabled:    true,
+				Engine:     in.Engine,
+				SearxngURL: in.SearxngURL,
+				TavilyKey:  in.TavilyKey,
+				ExaKey:     in.ExaKey,
+				YouKey:     in.YouKey,
+			}, q, 5)
+			durMs := time.Since(t0).Milliseconds()
+			if err != nil {
+				writeJSON(w, 200, map[string]any{
+					"ok":          false,
+					"error":       err.Error(),
+					"attempted":   res.Attempted,
+					"duration_ms": durMs,
+				})
+				return
+			}
+			writeJSON(w, 200, map[string]any{
+				"ok":            true,
+				"query":         res.Query,
+				"engine_used":   res.EngineUsed,
+				"intent":        res.Intent,
+				"results":       res.Results,
+				"attempted":     res.Attempted,
+				"fallback_note": res.FallbackNote,
+				"duration_ms":   durMs,
+			})
 		})
 
 		// 系统提示词预览：返回内置核心提示词、自定义提示词及 token 预估，供设置页查看/编辑。

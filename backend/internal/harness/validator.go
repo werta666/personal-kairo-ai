@@ -95,6 +95,25 @@ func ValidateWithReport(spec *PluginSpec) QualityReport {
 			if strings.TrimSpace(blk.HTML) == "" {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("UI 块 #%d (html_widget) 缺少 html 内容", idx+1))
 				rep.Score -= 10
+			} else {
+				low := strings.ToLower(blk.HTML)
+				for _, bad := range []string{"parent.document", "window.top", "top.location", "document.cookie"} {
+					if strings.Contains(low, bad) {
+						rep.Errors = append(rep.Errors, fmt.Sprintf("html_widget 块 #%d 包含禁止的宿主页越权访问: %s", idx+1, bad))
+					}
+				}
+				if strings.Contains(low, "eval(") || strings.Contains(low, "new function(") {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("html_widget 块 #%d 含动态代码执行（eval/new Function），审批前请确认来源", idx+1))
+					rep.Score -= 15
+				}
+				if strings.Contains(low, "<script src=\"http") || strings.Contains(low, "<script src='http") {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("html_widget 块 #%d 引用外部脚本 CDN，离线环境可能不可用", idx+1))
+					rep.Score -= 10
+				}
+				if strings.Count(low, "<script") != strings.Count(low, "</script>") {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("html_widget 块 #%d 的 <script> 标签可能未成对闭合", idx+1))
+					rep.Score -= 10
+				}
 			}
 		}
 	}

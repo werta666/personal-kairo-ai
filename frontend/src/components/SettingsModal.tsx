@@ -19,13 +19,26 @@ import {
   Lock,
   ChevronDown,
   ChevronUp,
+  Globe,
+  Search,
 } from 'lucide-react'
-import { api, getWailsBridge, type LLMModelConfig, type LLMProvider } from '../lib/api'
+import { api, getWailsBridge, type LLMModelConfig, type LLMProvider, type WebSearchTestResponse } from '../lib/api'
 import { formatTokenInput, parseTokenCount } from '../lib/tokenUnits'
 import { useAppStore } from '../store/useAppStore'
 import { ReasoningSlider } from './ReasoningSlider'
 
-type SettingsTab = 'providers' | 'system' | 'general' | 'harness'
+type SettingsTab = 'providers' | 'search' | 'system' | 'general' | 'harness'
+
+const SEARCH_ENGINES = [
+  { id: 'auto', name: '智能自动', badge: '免 Key', desc: '按意图路由并在失败时自动降级到其他引擎' },
+  { id: 'bing', name: 'Bing', badge: '免 Key', desc: '通用网页搜索，中文结果较全' },
+  { id: 'ddg-lite', name: 'DuckDuckGo Lite', badge: '免 Key', desc: '轻量无追踪网页搜索' },
+  { id: 'anysearch', name: 'AnySearch', badge: '免 Key', desc: '免密钥聚合 JSON 搜索接口' },
+  { id: 'searxng', name: 'SearXNG', badge: '免 Key', desc: '支持自定义实例，默认轮询 6 个公共节点' },
+  { id: 'tavily', name: 'Tavily', badge: '免 Key / 可选提额', desc: '默认 keyless 模式，填入 Key 可提额' },
+  { id: 'exa', name: 'Exa', badge: '免 Key / 可选提额', desc: '默认走 MCP 免 Key 入口，偏技术/论文' },
+  { id: 'you', name: 'You.com', badge: '免 Key / 可选提额', desc: '默认 agents/search 免费接口' },
+]
 
 const ADAPTER_OPTIONS = [
   { value: 'openai_compat', label: 'OpenAI 兼容 / 第三方网关' },
@@ -160,6 +173,19 @@ export function SettingsModal() {
   const [themeVal, setThemeVal] = useState('dark')
   const [autoPropose, setAutoPropose] = useState(true)
 
+  // 免费多引擎联网搜索（移植自 DDDMUC/dsh-free-search）
+  const [searchEnabled, setSearchEnabled] = useState(true)
+  const [searchEngine, setSearchEngine] = useState('auto')
+  const [searchAutoIntent, setSearchAutoIntent] = useState(true)
+  const [searchSearxngURL, setSearchSearxngURL] = useState('')
+  const [searchTavilyKey, setSearchTavilyKey] = useState('')
+  const [searchExaKey, setSearchExaKey] = useState('')
+  const [searchYouKey, setSearchYouKey] = useState('')
+  const [searchKeysExpanded, setSearchKeysExpanded] = useState(false)
+  const [searchTestQuery, setSearchTestQuery] = useState('DeepSeek Harness 最新动态')
+  const [searchTesting, setSearchTesting] = useState(false)
+  const [searchTestRes, setSearchTestRes] = useState<WebSearchTestResponse | null>(null)
+
   // 系统提示词：自定义补充编辑 + 内置核心提示词查看 + token 预估
   const [systemDraft, setSystemDraft] = useState('')
   const [corePrompt, setCorePrompt] = useState('')
@@ -180,6 +206,14 @@ export function SettingsModal() {
     wasOpenRef.current = true
     setThemeVal(settings?.theme || 'dark')
     setAutoPropose(settings?.harness_auto_propose ?? true)
+    setSearchEnabled(settings?.search_enabled ?? true)
+    setSearchEngine(settings?.search_engine || 'auto')
+    setSearchAutoIntent(settings?.search_auto_intent ?? true)
+    setSearchSearxngURL(settings?.search_searxng_url || '')
+    setSearchTavilyKey(settings?.search_tavily_key || '')
+    setSearchExaKey(settings?.search_exa_key || '')
+    setSearchYouKey(settings?.search_you_key || '')
+    setSearchTestRes(null)
     const initialID = activeProviderID || providers[0]?.id || 'custom-gateway'
     setSelectedProvID(initialID)
     const found = providers.find((p) => p.id === initialID) || providers[0] || null
@@ -349,16 +383,26 @@ export function SettingsModal() {
     }
   }
 
+  const buildSettingsPatch = (overrides?: Partial<typeof settings>) => ({
+    ...settings!,
+    theme: themeVal,
+    harness_auto_propose: autoPropose,
+    system_prompt: systemDraft,
+    search_enabled: searchEnabled,
+    search_engine: searchEngine,
+    search_auto_intent: searchAutoIntent,
+    search_searxng_url: searchSearxngURL.trim(),
+    search_tavily_key: searchTavilyKey.trim(),
+    search_exa_key: searchExaKey.trim(),
+    search_you_key: searchYouKey.trim(),
+    ...overrides,
+  })
+
   const saveGeneralAndHarness = async () => {
     if (!settings) return
     setSaving(true)
     try {
-      await api.saveSettings({
-        ...settings,
-        theme: themeVal,
-        harness_auto_propose: autoPropose,
-        system_prompt: systemDraft,
-      })
+      await api.saveSettings(buildSettingsPatch())
       setTheme(themeVal as 'light' | 'dark' | 'system')
       await bootstrap()
       pushToast({ title: '偏好已保存', body: '系统设置已生效', kind: 'success' })
@@ -370,16 +414,49 @@ export function SettingsModal() {
     }
   }
 
+  const saveSearchSettings = async () => {
+    if (!settings) return
+    setSaving(true)
+    try {
+      await api.saveSettings(buildSettingsPatch())
+      await bootstrap()
+      pushToast({
+        title: '搜索引擎已保存',
+        body: searchEnabled ? `当前引擎：${searchEngine}` : '已关闭联网搜索',
+        kind: 'success',
+      })
+    } catch (err: any) {
+      pushToast({ title: '保存失败', body: err?.message || '', kind: 'warning' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const runSearchTest = async () => {
+    setSearchTesting(true)
+    setSearchTestRes(null)
+    try {
+      const res = await api.testWebSearch({
+        query: searchTestQuery.trim() || 'DeepSeek Harness 最新动态',
+        engine: searchEngine,
+        searxng_url: searchSearxngURL.trim(),
+        tavily_key: searchTavilyKey.trim(),
+        exa_key: searchExaKey.trim(),
+        you_key: searchYouKey.trim(),
+      })
+      setSearchTestRes(res)
+    } catch (err: any) {
+      setSearchTestRes({ ok: false, error: err?.message || '测试请求失败', duration_ms: 0 })
+    } finally {
+      setSearchTesting(false)
+    }
+  }
+
   const saveSystemPrompt = async () => {
     if (!settings) return
     setSaving(true)
     try {
-      await api.saveSettings({
-        ...settings,
-        theme: themeVal,
-        harness_auto_propose: autoPropose,
-        system_prompt: systemDraft.trim(),
-      })
+      await api.saveSettings(buildSettingsPatch({ system_prompt: systemDraft.trim() }))
       await bootstrap()
       pushToast({
         title: '系统提示词已保存',
@@ -430,6 +507,9 @@ export function SettingsModal() {
               <button onClick={() => setTab('providers')} className={navClass(tab === 'providers')}>
                 <Cpu className={`h-3.5 w-3.5 ${tab === 'providers' ? 'text-[var(--accent)]' : ''}`} /> 模型与服务商
               </button>
+              <button onClick={() => setTab('search')} className={navClass(tab === 'search')}>
+                <Globe className={`h-3.5 w-3.5 ${tab === 'search' ? 'text-[var(--accent)]' : ''}`} /> 搜索引擎
+              </button>
               <button onClick={() => setTab('system')} className={navClass(tab === 'system')}>
                 <MessageSquare className={`h-3.5 w-3.5 ${tab === 'system' ? 'text-[var(--accent)]' : ''}`} /> 系统提示词
               </button>
@@ -453,12 +533,14 @@ export function SettingsModal() {
             <div>
               <div className="text-[14px] font-semibold tracking-tight">
                 {tab === 'providers' && '模型服务商'}
+                {tab === 'search' && '搜索引擎'}
                 {tab === 'system' && '系统提示词'}
                 {tab === 'general' && '外观与工作区'}
                 {tab === 'harness' && 'AI 自我拓展'}
               </div>
               <div className="mt-0.5 text-[10.5px] text-[var(--text-secondary)]">
                 {tab === 'providers' && '配置服务商、模型能力与思考等级'}
+                {tab === 'search' && '免 Key 多引擎联网搜索与意图自动触发（基于 dsh-free-search）'}
                 {tab === 'system' && '查看内置提示词，编辑自定义指令并预估每轮注入开销'}
                 {tab === 'general' && '外观主题与 Local-First 本地工作区'}
                 {tab === 'harness' && 'AI 自我模块化拓展（DeepSeek Harness）'}
@@ -1065,6 +1147,213 @@ export function SettingsModal() {
                   className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
                 >
                   {saving ? '保存中...' : '保存设置'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'search' && (
+            <div className="flex flex-1 flex-col justify-between overflow-hidden p-5">
+              <div className="flex-1 space-y-3.5 overflow-y-auto pr-1">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div>
+                      <div className="text-[12.5px] font-semibold">启用联网搜索</div>
+                      <div className="mt-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                        向 Agent 注册 <code className="rounded bg-[var(--bg-subtle)] px-1">web_search</code> 工具
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={searchEnabled}
+                      onClick={() => setSearchEnabled((v) => !v)}
+                      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                        searchEnabled ? 'bg-[var(--accent)]' : 'bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${
+                          searchEnabled ? 'left-[22px]' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                    <div>
+                      <div className="text-[12.5px] font-semibold">对话意图自动搜索</div>
+                      <div className="mt-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                        识别实时/新闻/查资料意图后自动提示调用
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={searchAutoIntent}
+                      onClick={() => setSearchAutoIntent((v) => !v)}
+                      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                        searchAutoIntent ? 'bg-[var(--accent)]' : 'bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${
+                          searchAutoIntent ? 'left-[22px]' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">默认搜索引擎</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {SEARCH_ENGINES.map((eng) => {
+                      const active = searchEngine === eng.id
+                      return (
+                        <button
+                          key={eng.id}
+                          type="button"
+                          onClick={() => setSearchEngine(eng.id)}
+                          className={`rounded-xl border p-2.5 text-left transition ${
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]/60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-semibold">{eng.name}</span>
+                            <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-secondary)]">
+                              {eng.badge}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-secondary)]">
+                            {eng.desc}
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    自定义 SearXNG 实例地址（可选）
+                  </label>
+                  <input
+                    value={searchSearxngURL}
+                    onChange={(e) => setSearchSearxngURL(e.target.value)}
+                    placeholder="https://your-searxng.example.com（留空则轮询内置公共节点）"
+                    className="apple-input w-full px-3 py-1.5 font-mono text-[11.5px]"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setSearchKeysExpanded((v) => !v)}
+                    className="mt-2.5 flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    {searchKeysExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                    可选提额 API Key（Tavily / Exa / You.com，留空仍走免费模式）
+                  </button>
+                  {searchKeysExpanded && (
+                    <div className="mt-2.5 grid grid-cols-1 gap-2">
+                      <input
+                        type="password"
+                        value={searchTavilyKey}
+                        onChange={(e) => setSearchTavilyKey(e.target.value)}
+                        placeholder="Tavily API Key（tvly-...）"
+                        className="apple-input w-full px-3 py-1.5 font-mono text-[11.5px]"
+                      />
+                      <input
+                        type="password"
+                        value={searchExaKey}
+                        onChange={(e) => setSearchExaKey(e.target.value)}
+                        placeholder="Exa API Key"
+                        className="apple-input w-full px-3 py-1.5 font-mono text-[11.5px]"
+                      />
+                      <input
+                        type="password"
+                        value={searchYouKey}
+                        onChange={(e) => setSearchYouKey(e.target.value)}
+                        placeholder="You.com API Key"
+                        className="apple-input w-full px-3 py-1.5 font-mono text-[11.5px]"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[12px] font-semibold">连通性测试</span>
+                    <span className="text-[10.5px] text-[var(--text-secondary)]">不保存也可直接测试当前选项</span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      value={searchTestQuery}
+                      onChange={(e) => setSearchTestQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void runSearchTest()
+                      }}
+                      placeholder="输入测试关键词..."
+                      className="apple-input flex-1 px-3 py-1.5 text-[12px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void runSearchTest()}
+                      disabled={searchTesting}
+                      className="apple-btn-secondary flex shrink-0 items-center gap-1.5 px-3 py-1.5 text-[11.5px]"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                      {searchTesting ? '搜索中...' : '测试搜索'}
+                    </button>
+                  </div>
+
+                  {searchTestRes && (
+                    <div className="mt-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 text-[11px]">
+                      {searchTestRes.ok ? (
+                        <>
+                          <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-secondary)]">
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-500">
+                              成功 · {searchTestRes.engine_used}
+                            </span>
+                            <span>{searchTestRes.duration_ms} ms</span>
+                            {searchTestRes.intent && <span>意图：{searchTestRes.intent}</span>}
+                            {searchTestRes.fallback_note && (
+                              <span className="text-amber-500">{searchTestRes.fallback_note}</span>
+                            )}
+                          </div>
+                          <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                            {(searchTestRes.results || []).slice(0, 5).map((item, idx) => (
+                              <div key={`${item.url}-${idx}`} className="rounded-lg bg-[var(--bg-surface)] px-2 py-1.5">
+                                <div className="truncate font-medium text-[var(--text-primary)]">{item.title}</div>
+                                <div className="truncate font-mono text-[9.5px] text-[var(--text-secondary)]">{item.url}</div>
+                              </div>
+                            ))}
+                            {(!searchTestRes.results || searchTestRes.results.length === 0) && (
+                              <div className="text-[var(--text-secondary)]">无匹配结果</div>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-amber-500">
+                          测试失败：{searchTestRes.error}
+                          {searchTestRes.attempted && searchTestRes.attempted.length > 0
+                            ? `（已尝试：${searchTestRes.attempted.join(', ')}）`
+                            : ''}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-3">
+                <button
+                  onClick={() => void saveSearchSettings()}
+                  disabled={saving}
+                  className="apple-btn-primary px-4 py-1.5 text-[12.5px]"
+                >
+                  {saving ? '保存中...' : '保存搜索引擎设置'}
                 </button>
               </div>
             </div>
