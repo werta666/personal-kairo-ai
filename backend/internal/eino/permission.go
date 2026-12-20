@@ -46,6 +46,8 @@ func PermissionLabel(p string) string {
 var readOnlyTools = map[string]bool{
 	"search_vault":         true,
 	"web_search":           true,
+	"plan_tasks":           true,
+	"run_subagents":        true,
 	"list_workspace_files": true,
 	"read_document":        true,
 	"list_harness_plugins": true,

@@ -21,8 +21,9 @@ const (
 	acceptLang = "zh-CN,zh;q=0.9,en;q=0.8"
 )
 
-// Public endpoints collected from DDDMUC/dsh-free-search.
+// Public endpoints collected from DDDMUC/dsh-free-search + domestic 360 Search (so.com).
 var (
+	SoURL            = "https://www.so.com/s"
 	BingURL          = "https://www.bing.com/search"
 	DDGLiteURL       = "https://lite.duckduckgo.com/lite/"
 	AnySearchURL     = "https://api.anysearch.com/v1/search"
@@ -38,6 +39,16 @@ var (
 		"https://searx.tiekoetter.com",
 		"https://search.inetol.net",
 		"https://paulgo.io",
+	}
+
+	sharedHTTPClient = &http.Client{
+		Timeout: 6 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        24,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     60 * time.Second,
+			TLSHandshakeTimeout: 4 * time.Second,
+		},
 	}
 )
 
@@ -78,6 +89,11 @@ var (
 	realtimeCueRe    = regexp.MustCompile(`(?i)最新|今天.*(新闻|天气|股价|汇率|发生)|实时|刚刚|本周|本月|2026年|官网|最新版|发布时间|多少钱|价格|天气预报|股价|汇率|比特币`)
 	localOnlyRe      = regexp.MustCompile(`(?i)知识库|资料库|记忆库|本地文件|工作区|日历|提醒|定时任务|周报|合同|skill|技能|插件|模块|harness`)
 
+	soItemRe     = regexp.MustCompile(`(?s)<li[^>]*class="[^"]*res-list[^"]*"[^>]*>(.*?)</li>`)
+	soTitleRe    = regexp.MustCompile(`(?s)<h3[^>]*class="[^"]*res-title[^"]*"[^>]*>.*?<a([^>]*)>(.*?)</a>`)
+	soHrefRe     = regexp.MustCompile(`href="([^"]+)"`)
+	soMDURLRe    = regexp.MustCompile(`data-mdurl="([^"]+)"`)
+	soDescRe     = regexp.MustCompile(`(?s)<p[^>]*class="[^"]*res-desc[^"]*"[^>]*>(.*?)</p>`)
 	bingAlgoRe   = regexp.MustCompile(`(?s)<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>`)
 	bingTitleRe  = regexp.MustCompile(`(?s)<h2[^>]*>.*?<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
 	bingSnipRe   = regexp.MustCompile(`(?s)<(?:p|div)[^>]*class="[^"]*b_(?:caption|lineclamp|paractl)[^"]*"[^>]*>(.*?)</(?:p|div)>`)
@@ -133,11 +149,18 @@ func SelectEngineOrder(cfg SearchConfig, query string) []string {
 	intent := ClassifyIntent(query)
 	var pool []string
 	if intent == "academic" || intent == "code" {
-		pool = []string{"exa", "tavily", "bing", "ddg-lite", "anysearch", "searxng", "you"}
-	} else if hasChinese(query) || intent == "news" || intent == "finance" || intent == "shopping" {
-		pool = []string{"bing", "anysearch", "tavily", "ddg-lite", "searxng", "you", "exa"}
+		if hasChinese(query) {
+			pool = []string{"so", "bing", "exa", "tavily", "ddg-lite", "anysearch", "searxng", "you"}
+		} else {
+			pool = []string{"exa", "tavily", "bing", "ddg-lite", "anysearch", "searxng", "you", "so"}
+		}
+	} else if hasChinese(query) {
+		// Domestic Chinese queries route to 360 (so.com) first because cn.bing.com relaxes rare Chinese terms to single chars.
+		pool = []string{"so", "bing", "anysearch", "tavily", "ddg-lite", "searxng", "you", "exa"}
+	} else if intent == "news" || intent == "finance" || intent == "shopping" {
+		pool = []string{"bing", "anysearch", "tavily", "ddg-lite", "searxng", "you", "exa", "so"}
 	} else {
-		pool = []string{"bing", "tavily", "exa", "ddg-lite", "anysearch", "searxng", "you"}
+		pool = []string{"bing", "tavily", "exa", "ddg-lite", "anysearch", "searxng", "you", "so"}
 	}
 
 	preferred := strings.TrimSpace(strings.ToLower(cfg.Engine))
@@ -153,6 +176,36 @@ func SelectEngineOrder(cfg SearchConfig, query string) []string {
 	return out
 }
 
+// isChineseRelaxedMismatch detects when an engine (notably cn.bing.com) dropped a multi-char Chinese term
+// and returned unrelated single-character dictionary hits (e.g. "极创云计算" -> "极（汉语文字）_百度百科").
+func isChineseRelaxedMismatch(query string, results []SearchResult) bool {
+	if len(results) == 0 {
+		return false
+	}
+	var han []rune
+	for _, r := range query {
+		if unicode.Is(unicode.Han, r) {
+			han = append(han, r)
+		}
+	}
+	if len(han) < 3 {
+		return false
+	}
+	bigrams := make([]string, 0, len(han)-1)
+	for i := 0; i < len(han)-1; i++ {
+		bigrams = append(bigrams, string(han[i:i+2]))
+	}
+	for _, res := range results {
+		blob := res.Title + " " + res.Snippet
+		for _, bg := range bigrams {
+			if strings.Contains(blob, bg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func Search(ctx context.Context, cfg SearchConfig, query string, maxResults int) (*SearchResponse, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -163,6 +216,7 @@ func Search(ctx context.Context, cfg SearchConfig, query string, maxResults int)
 	}
 	intent := ClassifyIntent(q)
 	order := SelectEngineOrder(cfg, q)
+	preferred := strings.TrimSpace(strings.ToLower(cfg.Engine))
 	resp := &SearchResponse{
 		Query:     q,
 		Intent:    intent,
@@ -171,16 +225,18 @@ func Search(ctx context.Context, cfg SearchConfig, query string, maxResults int)
 	}
 
 	var errs []string
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := sharedHTTPClient
 	for _, eng := range order {
 		if ctx.Err() != nil {
 			break
 		}
 		resp.Attempted = append(resp.Attempted, eng)
-		ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ectx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		var results []SearchResult
 		var err error
 		switch eng {
+		case "so":
+			results, err = searchSo(ectx, client, q, maxResults)
 		case "bing":
 			results, err = searchBing(ectx, client, q, maxResults)
 		case "ddg-lite":
@@ -205,10 +261,17 @@ func Search(ctx context.Context, cfg SearchConfig, query string, maxResults int)
 		}
 		results = dedupeResults(results, maxResults)
 		if len(results) > 0 {
+			// Guard against cn.bing.com collapsing rare Chinese brand/entity queries to a single char.
+			if eng == "bing" && isChineseRelaxedMismatch(q, results) && (preferred == "" || preferred == "auto") {
+				errs = append(errs, "bing: 中文词被过度拆分（相关性不足），已自动切换")
+				continue
+			}
 			resp.EngineUsed = eng
 			resp.Results = results
 			if len(resp.Attempted) > 1 {
 				resp.FallbackNote = fmt.Sprintf("前序引擎不可用，已自动回退至 %s", eng)
+			} else if eng == "bing" && isChineseRelaxedMismatch(q, results) {
+				resp.FallbackNote = "提示：Bing 将该中文词拆分为单字返回，建议切换为「智能自动」或「360 搜索」"
 			}
 			return resp, nil
 		}
@@ -288,6 +351,57 @@ func DecodeDDGURL(raw string) string {
 		}
 	}
 	return u
+}
+
+func searchSo(ctx context.Context, client *http.Client, query string, max int) ([]SearchResult, error) {
+	u := SoURL + "?q=" + url.QueryEscape(query)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept-Language", acceptLang)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, err
+	}
+	blocks := soItemRe.FindAllStringSubmatch(string(body), max*2)
+	out := make([]SearchResult, 0, len(blocks))
+	for _, b := range blocks {
+		tm := soTitleRe.FindStringSubmatch(b[1])
+		if len(tm) < 3 {
+			continue
+		}
+		attrs := tm[1]
+		target := ""
+		if mm := soMDURLRe.FindStringSubmatch(attrs); len(mm) >= 2 {
+			target = html.UnescapeString(strings.TrimSpace(mm[1]))
+		}
+		if target == "" {
+			if hm := soHrefRe.FindStringSubmatch(attrs); len(hm) >= 2 {
+				target = html.UnescapeString(strings.TrimSpace(hm[1]))
+			}
+		}
+		if target == "" {
+			continue
+		}
+		snip := ""
+		if dm := soDescRe.FindStringSubmatch(b[1]); len(dm) >= 2 {
+			snip = cleanText(dm[1])
+		}
+		out = append(out, SearchResult{
+			Title:   cleanText(tm[2]),
+			URL:     target,
+			Snippet: snip,
+			Engine:  "so",
+		})
+	}
+	return out, nil
 }
 
 func searchBing(ctx context.Context, client *http.Client, query string, max int) ([]SearchResult, error) {

@@ -404,19 +404,23 @@ func (s *Store) AppendChatTelemetry(ctx context.Context, t *ChatTelemetry) error
 	if t.Sources == nil {
 		srRaw = []byte("[]")
 	}
+	var teamRaw []byte
+	if t.TeamRun != nil {
+		teamRaw, _ = json.Marshal(t.TeamRun)
+	}
 	return s.Pool.QueryRow(ctx, `
 		INSERT INTO chat_telemetry (
 			session_id, round_index, model_name, status,
 			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_used, context_window,
 			ttft_ms, duration_ms, tok_per_sec, tool_steps, usage_source,
-			breakdown, trace, sources, error_message
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+			breakdown, trace, sources, team_run, error_message
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 		RETURNING id, created_at
 	`,
 		t.SessionID, t.RoundIndex, t.ModelName, t.Status,
 		t.PromptTokens, t.CompletionTokens, t.CachedTokens, t.TotalTokens, t.ContextUsed, t.ContextWindow,
 		t.TTFTMs, t.DurationMs, t.TokPerSec, t.ToolSteps, t.UsageSource,
-		bdRaw, trRaw, srRaw, t.ErrorMessage,
+		bdRaw, trRaw, srRaw, teamRaw, t.ErrorMessage,
 	).Scan(&t.ID, &t.CreatedAt)
 }
 
@@ -425,7 +429,7 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 		SELECT id, session_id, round_index, model_name, status,
 			prompt_tokens, completion_tokens, cached_tokens, total_tokens, context_used, context_window,
 			ttft_ms, duration_ms, tok_per_sec, tool_steps, usage_source,
-			breakdown, trace, sources, error_message, created_at
+			breakdown, trace, sources, team_run, error_message, created_at
 		FROM chat_telemetry WHERE session_id = $1 ORDER BY round_index ASC, id ASC
 	`, sessionID)
 	if err != nil {
@@ -441,18 +445,24 @@ func (s *Store) ListChatTelemetry(ctx context.Context, sessionID uuid.UUID) ([]C
 
 	for rows.Next() {
 		var t ChatTelemetry
-		var bdRaw, trRaw, srRaw []byte
+		var bdRaw, trRaw, srRaw, teamRaw []byte
 		if err := rows.Scan(
 			&t.ID, &t.SessionID, &t.RoundIndex, &t.ModelName, &t.Status,
 			&t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.TotalTokens, &t.ContextUsed, &t.ContextWindow,
 			&t.TTFTMs, &t.DurationMs, &t.TokPerSec, &t.ToolSteps, &t.UsageSource,
-			&bdRaw, &trRaw, &srRaw, &t.ErrorMessage, &t.CreatedAt,
+			&bdRaw, &trRaw, &srRaw, &teamRaw, &t.ErrorMessage, &t.CreatedAt,
 		); err != nil {
 			return nil, sum, err
 		}
 		_ = json.Unmarshal(bdRaw, &t.Breakdown)
 		_ = json.Unmarshal(trRaw, &t.Trace)
 		_ = json.Unmarshal(srRaw, &t.Sources)
+		if len(teamRaw) > 0 && string(teamRaw) != "null" {
+			var tr TeamRunState
+			if err := json.Unmarshal(teamRaw, &tr); err == nil {
+				t.TeamRun = &tr
+			}
+		}
 
 		effectiveCtx := EffectiveContextUsed(t)
 		t.ContextUsed = effectiveCtx

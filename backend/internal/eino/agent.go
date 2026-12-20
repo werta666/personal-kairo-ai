@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/adk"
@@ -74,7 +75,7 @@ type ChatOptions struct {
 	ProviderID                string                                                    `json:"provider_id"`
 	ModelID                   string                                                    `json:"model_id"`
 	ReasoningEffort           string                                                    `json:"reasoning_effort"`
-	Mode                      string                                                    `json:"mode,omitempty"`       // standard | retrieval | create
+	Mode                      string                                                    `json:"mode,omitempty"`       // standard | retrieval | create | team
 	Permission                string                                                    `json:"permission,omitempty"` // read_only | workspace | full
 	Images                    []ChatImageInput                                          `json:"images,omitempty"`
 	Attachments               []ChatAttachment                                          `json:"attachments,omitempty"`
@@ -86,7 +87,7 @@ type ChatOptions struct {
 }
 
 type StreamEvent struct {
-	Type         string                         `json:"type"` // status | delta | tool_start | tool_end | artifact | telemetry | done | error
+	Type         string                         `json:"type"` // status | delta | tool_start | tool_end | artifact | team_state | telemetry | done | error
 	Content      string                         `json:"content,omitempty"`
 	Tool         string                         `json:"tool,omitempty"`
 	Duration     int64                          `json:"duration_ms,omitempty"`
@@ -94,6 +95,7 @@ type StreamEvent struct {
 	ArtifactKind string                         `json:"artifact_kind,omitempty"` // plugin | skill
 	ArtifactID   string                         `json:"artifact_id,omitempty"`
 	ArtifactName string                         `json:"artifact_name,omitempty"`
+	TeamRun      *store.TeamRunState            `json:"team_run,omitempty"`
 	Telemetry    *store.ChatTelemetry           `json:"telemetry,omitempty"`
 	Session      *store.SessionTelemetrySummary `json:"session_summary,omitempty"`
 }
@@ -131,7 +133,16 @@ func NewAgentService(
 }
 
 // ChatStream runs a conversation turn using Eino ADK Runner, streams SSE events, and persists real telemetry.
-func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts ChatOptions, userText string, emit func(StreamEvent)) error {
+func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts ChatOptions, userText string, rawEmit func(StreamEvent)) error {
+	var emitMu sync.Mutex
+	emit := func(ev StreamEvent) {
+		if rawEmit == nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		rawEmit(ev)
+	}
 	startTime := time.Now()
 	emit(StreamEvent{Type: "status", Content: "thinking"})
 
@@ -199,7 +210,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		msg := fmt.Sprintf("模型初始化失败：%v。请在设置中检查服务商地址与 API Key。", err)
 		emit(StreamEvent{Type: "delta", Content: msg})
 		_, _ = a.store.AppendChatMessage(ctx, sessionID, "assistant", msg, nil)
-		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, 0, meta.ContextWindow, "error", startTime, time.Now(), 0, 0, 0, 0, "estimated", store.ContextBreakdown{}, nil, nil, err.Error(), emit)
+		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, 0, meta.ContextWindow, "error", startTime, time.Now(), 0, 0, 0, 0, "estimated", store.ContextBreakdown{}, nil, nil, nil, err.Error(), emit)
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
@@ -217,7 +228,7 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 		}
 		pTok := bd.System + bd.Tools + bd.Skills + bd.History + bd.ToolOutputs
 		cTok := estimateTokens(reply)
-		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, "local-vault-search", pTok+cTok, meta.ContextWindow, "ok", startTime, firstTok, pTok, cTok, 0, pTok+cTok, "estimated", bd, trace, nil, "", emit)
+		a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, "local-vault-search", pTok+cTok, meta.ContextWindow, "ok", startTime, firstTok, pTok, cTok, 0, pTok+cTok, "estimated", bd, trace, nil, nil, "", emit)
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
@@ -262,7 +273,11 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 				msgText += relatedMemBlock
 			}
 			if isLatestUser && settings.SearchEnabled && settings.SearchAutoIntent && websearch.ShouldAutoSearch(m.Content) {
-				msgText += "\n\n【系统意图提示】用户问题涉及联网检索或实时信息，请优先调用 `web_search` 工具获取最新公开资料并注明来源链接。"
+				if opts.Mode == "team" {
+					msgText += "\n\n【系统意图提示】用户问题涉及联网检索或实时信息，请主控在 `plan_tasks` 中安排 `researcher` 子 Agent，并在 `run_subagents` 中并行派发其调用 `web_search` 获取最新公开资料与来源链接（或直接先调用 `web_search`）。"
+				} else {
+					msgText += "\n\n【系统意图提示】用户问题涉及联网检索或实时信息，请优先调用 `web_search` 工具获取最新公开资料并注明来源链接。"
+				}
 			}
 			if isLatestUser && len(opts.Attachments) > 0 {
 				if attachBlock := a.buildAttachmentBlock(ctx, scopedFS, opts.Attachments); attachBlock != "" {
@@ -300,6 +315,18 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	toolsList, err := a.buildTools(ctx, wsProfile, scopedFS, settings, settings.HarnessAutoPropose || opts.Mode == "create", perm, opts)
 	if err != nil {
 		return err
+	}
+
+	var teamCoord *teamCoordinator
+	if opts.Mode == "team" {
+		var forkPrefix []*schema.Message
+		if len(einoHistory) > 1 {
+			forkPrefix = append(forkPrefix, einoHistory[:len(einoHistory)-1]...)
+		}
+		teamCoord = newTeamCoordinator(ctx, cm, scopedFS, toolsList, forkPrefix, emit)
+		if teamTools, tErr := teamCoord.BuildTools(); tErr == nil {
+			toolsList = append(toolsList, teamTools...)
+		}
 	}
 
 	var handlers []adk.ChatModelAgentMiddleware
@@ -569,7 +596,19 @@ func (a *AgentService) ChatStream(ctx context.Context, sessionID uuid.UUID, opts
 	if runErrMsg != "" {
 		status = "error"
 	}
-	a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, lastContextTokens, meta.ContextWindow, status, startTime, firstTokenAt, promptTokens, completionTokens, cachedTokens, totalTokens, usageSource, bd, trace, roundSources, runErrMsg, emit)
+	var finalTeamRun *store.TeamRunState
+	if teamCoord != nil && teamCoord.Used() {
+		for _, vRaw := range teamCoord.VaultOutputs() {
+			appendVaultSources(vRaw, &roundSources, seenSources)
+		}
+		sp, sc, sk, st := teamCoord.AggregatedUsage()
+		promptTokens += sp
+		completionTokens += sc
+		cachedTokens += sk
+		totalTokens += st
+		finalTeamRun = teamCoord.Finalize(runErrMsg == "")
+	}
+	a.finishAndSaveTelemetry(ctx, sessionID, roundIdx, meta.ModelID, lastContextTokens, meta.ContextWindow, status, startTime, firstTokenAt, promptTokens, completionTokens, cachedTokens, totalTokens, usageSource, bd, trace, roundSources, finalTeamRun, runErrMsg, emit)
 	emit(StreamEvent{Type: "done"})
 	return nil
 }
@@ -589,6 +628,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 	bd store.ContextBreakdown,
 	trace []store.TraceStep,
 	sources []store.SourceRef,
+	teamRun *store.TeamRunState,
 	errMsg string,
 	emit func(StreamEvent),
 ) {
@@ -628,6 +668,7 @@ func (a *AgentService) finishAndSaveTelemetry(
 		Breakdown:        bd,
 		Trace:            trace,
 		Sources:          sources,
+		TeamRun:          teamRun,
 		ErrorMessage:     errMsg,
 	}
 	_ = a.store.AppendChatTelemetry(ctx, tel)
@@ -1200,6 +1241,8 @@ func RenderBaseInstruction(mode string) string {
 		instruction += "\n\n当前为记忆与资料检索模式：优先检索资料库与记忆库，并附出处。"
 	case "create":
 		instruction += "\n\n" + createModeGuide
+	case "team":
+		instruction += "\n\n" + teamModeGuide
 	}
 	return instruction
 }

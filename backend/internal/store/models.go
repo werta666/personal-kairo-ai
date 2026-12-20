@@ -411,6 +411,37 @@ type SourceRef struct {
 	Heading string `json:"heading,omitempty"`
 }
 
+// TeamTaskRun tracks a single isolated subagent execution inside a multi-agent turn.
+type TeamTaskRun struct {
+	ID               string   `json:"id"`
+	Role             string   `json:"role"`
+	Title            string   `json:"title"`
+	Goal             string   `json:"goal"`
+	ContextMode      string   `json:"context_mode,omitempty"` // clean | fork
+	DependsOn        []string `json:"depends_on,omitempty"`
+	Wave             int      `json:"wave,omitempty"`
+	Status           string   `json:"status"` // pending | running | done | error
+	CurrentTool      string   `json:"current_tool,omitempty"`
+	Tools            []string `json:"tools,omitempty"`
+	Summary          string   `json:"summary,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	DurationMs       int64    `json:"duration_ms,omitempty"`
+	PromptTokens     int      `json:"prompt_tokens,omitempty"`
+	CompletionTokens int      `json:"completion_tokens,omitempty"`
+	CachedTokens     int      `json:"cached_tokens,omitempty"`
+	TotalTokens      int      `json:"total_tokens,omitempty"`
+}
+
+// TeamRunState is the live & persisted visual workflow snapshot for multi-agent mode.
+type TeamRunState struct {
+	Goal        string        `json:"goal,omitempty"`
+	Stage       string        `json:"stage"` // planning | running | synthesizing | done | error
+	Tasks       []TeamTaskRun `json:"tasks"`
+	Waves       int           `json:"waves,omitempty"`
+	DurationMs  int64         `json:"duration_ms,omitempty"`
+	TotalTokens int           `json:"total_tokens,omitempty"`
+}
+
 type ChatTelemetry struct {
 	ID               int64            `json:"id"`
 	SessionID        uuid.UUID        `json:"session_id"`
@@ -431,6 +462,7 @@ type ChatTelemetry struct {
 	Breakdown        ContextBreakdown `json:"breakdown"`
 	Trace            []TraceStep      `json:"trace"`
 	Sources          []SourceRef      `json:"sources,omitempty"`
+	TeamRun          *TeamRunState    `json:"team_run,omitempty"`
 	ErrorMessage     string           `json:"error_message,omitempty"`
 	CreatedAt        time.Time        `json:"created_at"`
 }

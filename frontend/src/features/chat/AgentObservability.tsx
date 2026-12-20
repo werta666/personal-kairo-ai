@@ -11,10 +11,12 @@ import {
   AlertCircle,
   PanelBottom,
   PanelRight,
+  Network,
 } from 'lucide-react'
-import type { ChatTelemetry, SessionTelemetrySummary } from '../../lib/api'
+import type { ChatTelemetry, SessionTelemetrySummary, TeamRunState } from '../../lib/api'
+import { MultiAgentFlowPanel } from './MultiAgentFlowPanel'
 
-export type ObsTab = 'all' | 'trace' | 'trend'
+export type ObsTab = 'all' | 'trace' | 'trend' | 'team'
 
 interface BarProps {
   items: ChatTelemetry[]
@@ -22,6 +24,8 @@ interface BarProps {
   streaming: boolean
   liveStatus: string
   modelLabel: string
+  mode?: string
+  liveTeamRun?: TeamRunState | null
   openTab: ObsTab | null
   onOpen: (tab: ObsTab) => void
 }
@@ -45,7 +49,33 @@ function HoverTip({ rows, footer }: { rows: TipRow[]; footer: string }) {
   )
 }
 
-export function AgentTelemetryBar({ items, summary, streaming, liveStatus, modelLabel, openTab, onOpen }: BarProps) {
+export function AgentTelemetryBar({
+  items,
+  summary,
+  streaming,
+  liveStatus,
+  modelLabel,
+  mode,
+  liveTeamRun,
+  openTab,
+  onOpen,
+}: BarProps) {
+  const latestTeamRun =
+    (liveTeamRun && liveTeamRun.tasks.length > 0 ? liveTeamRun : null) ||
+    [...items].reverse().find((r) => r.team_run && (r.team_run.tasks?.length || 0) > 0)?.team_run ||
+    null
+  const showTeamSegment = mode === 'team' || Boolean(latestTeamRun)
+  const teamTasks = latestTeamRun?.tasks || []
+  const teamDone = teamTasks.filter((t) => t.status === 'done').length
+  const teamRunning = teamTasks.filter((t) => t.status === 'running').length
+  const teamActive = streaming && (mode === 'team' || teamRunning > 0 || latestTeamRun?.stage === 'planning' || latestTeamRun?.stage === 'running')
+  const teamLabel = teamTasks.length
+    ? teamRunning > 0
+      ? `协作 ${teamRunning}/${teamTasks.length} 并行`
+      : latestTeamRun?.stage === 'synthesizing' && streaming
+        ? `协作汇总 ${teamDone}/${teamTasks.length}`
+        : `协作流 ${teamDone}/${teamTasks.length}`
+    : '多 Agent 协作流'
   const rounds = summary?.rounds ?? 0
   const steps = summary?.total_steps ?? 0
   const tokPerSec = summary?.avg_tok_per_sec ?? 0
@@ -106,6 +136,43 @@ export function AgentTelemetryBar({ items, summary, streaming, liveStatus, model
             ]}
           />
         </button>
+
+        {/* Multi-Agent Collaboration Flow entry */}
+        {showTeamSegment && (
+          <button type="button" onClick={() => onOpen('team')} className={seg('team')}>
+            <Network
+              className={`h-3 w-3 ${
+                teamActive ? 'animate-pulse text-[var(--accent)]' : teamTasks.length > 0 ? 'text-emerald-500' : 'text-[var(--accent)]'
+              }`}
+            />
+            <span className="font-medium text-[var(--text-primary)]">{teamLabel}</span>
+            <HoverTip
+              footer="点击展开可视化协作流程图"
+              rows={
+                teamTasks.length > 0
+                  ? [
+                      { label: '协作阶段', value: latestTeamRun?.stage === 'done' ? '已完成' : teamRunning > 0 ? `${teamRunning} 并发运行中` : '已拆解' },
+                      ...teamTasks.slice(0, 4).map((t) => ({
+                        label: t.title,
+                        value:
+                          t.status === 'running'
+                            ? t.current_tool || '运行中'
+                            : t.status === 'done'
+                              ? '已完成'
+                              : t.status === 'error'
+                                ? '异常'
+                                : '待执行',
+                      })),
+                    ]
+                  : [
+                      { label: '协作模式', value: '规划 · 隔离并行 · 汇总' },
+                      { label: '并发上限', value: '4 路独立子 Agent' },
+                      { label: '上下文策略', value: '结论回传，防主对话膨胀' },
+                    ]
+              }
+            />
+          </button>
+        )}
 
         {/* Rounds / steps / speed */}
         <button type="button" onClick={() => onOpen('trace')} className={seg('trace')}>
@@ -178,6 +245,7 @@ export function AgentObservabilityPanel({
   items,
   summary,
   streaming,
+  liveTeamRun = null,
   initialTab = 'all',
   onClose,
   dock = 'bottom',
@@ -186,6 +254,7 @@ export function AgentObservabilityPanel({
   items: ChatTelemetry[]
   summary: SessionTelemetrySummary | null
   streaming: boolean
+  liveTeamRun?: TeamRunState | null
   initialTab?: ObsTab
   onClose: () => void
   dock?: 'bottom' | 'right'
@@ -241,7 +310,7 @@ export function AgentObservabilityPanel({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {(['all', 'trace', 'trend'] as const).map((t) => (
+            {(['all', 'team', 'trace', 'trend'] as const).map((t) => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
@@ -251,7 +320,7 @@ export function AgentObservabilityPanel({
                     : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                {t === 'all' ? '核心全景' : t === 'trace' ? '运作轨迹' : '上下文趋势'}
+                {t === 'all' ? '核心全景' : t === 'team' ? '协作流' : t === 'trace' ? '运作轨迹' : '上下文趋势'}
               </button>
             ))}
             {onToggleDock && (
@@ -274,6 +343,11 @@ export function AgentObservabilityPanel({
             </button>
           </div>
         </div>
+
+        {/* Multi-Agent Collaboration Flow */}
+        {tab === 'team' && (
+          <MultiAgentFlowPanel liveRun={liveTeamRun} items={items} streaming={streaming} rightDock={rightDock} />
+        )}
 
         {/* Overview KPI + Multi-segment progress bar */}
         {(tab === 'all' || tab === 'trend') && (

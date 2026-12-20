@@ -312,6 +312,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS context_used INT NOT NULL DEFAULT 0;`,
 		// 溯源卡片：记录每轮回答实际引用的知识库来源文档。
 		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]'::jsonb;`,
+		// 多 Agent 协作流程快照：用于历史会话回看分工与并行结论。
+		`ALTER TABLE chat_telemetry ADD COLUMN IF NOT EXISTS team_run JSONB DEFAULT NULL;`,
 
 		`CREATE TABLE IF NOT EXISTS chat_messages (
 			id BIGSERIAL PRIMARY KEY,

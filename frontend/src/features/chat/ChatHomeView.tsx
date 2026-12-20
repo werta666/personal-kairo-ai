@@ -30,6 +30,7 @@ import {
   Wand2,
   UploadCloud,
   Loader2,
+  Network,
 } from 'lucide-react'
 import {
   api,
@@ -41,6 +42,7 @@ import {
   type OutputRecord,
   type SessionTelemetrySummary,
   type SourceRef,
+  type TeamRunState,
 } from '../../lib/api'
 import { folderGroupName, useAppStore } from '../../store/useAppStore'
 import { formatTokenCompact } from '../../lib/tokenUnits'
@@ -52,7 +54,7 @@ import { OutputFileCard, UserAttachmentCards, parseUserMessageContent } from './
 import { OutputPreviewModal } from './OutputPreviewModal'
 import { SourcePreviewModal } from './SourcePreviewModal'
 
-type ChatMode = 'standard' | 'retrieval' | 'create'
+type ChatMode = 'standard' | 'retrieval' | 'create' | 'team'
 type PermissionMode = 'read_only' | 'workspace' | 'full'
 
 interface ChatArtifact {
@@ -66,12 +68,14 @@ const MODE_LABELS: Record<ChatMode, string> = {
   standard: '标准模式',
   retrieval: '记忆与资料检索',
   create: '创造模式',
+  team: '多 Agent 协作',
 }
 
 const MODE_HINTS: Record<ChatMode, string> = {
   standard: '通用问答、日程、资料读取与报表导出',
   retrieval: '优先检索 library/ 与 Obsidian 双链记忆并附出处',
   create: '直接对话构建 Harness 模块插件与 Skill 技能',
+  team: '拆解复杂问题，多子 Agent 隔离并行调研/起草，主控汇总',
 }
 
 const PERMISSION_META: Record<PermissionMode, { label: string; desc: string }> = {
@@ -171,6 +175,7 @@ export function ChatHomeView() {
   const [inlineReply, setInlineReply] = useState('')
   const [replyingInline, setReplyingInline] = useState(false)
   const [activeTools, setActiveTools] = useState<{ name: string; done?: boolean; duration?: number }[]>([])
+  const [liveTeamRun, setLiveTeamRun] = useState<TeamRunState | null>(null)
 
   const prevBgStreamingRef = useRef(false)
 
@@ -219,6 +224,7 @@ export function ChatHomeView() {
     lastScrollTopRef.current = 0
     setShowScrollDown(false)
     setThinkingText('')
+    setLiveTeamRun(null)
     setInlineOption('')
     setInlineReply('')
     if (!activeSessionID) {
@@ -416,6 +422,7 @@ export function ChatHomeView() {
     setLiveStatus('thinking')
     setThinkingText('')
     setActiveTools([])
+    setLiveTeamRun(mode === 'team' ? { stage: 'planning', tasks: [] } : null)
 
     const attachNotes: string[] = []
     if (attachedDocs.length > 0) attachNotes.push(`[附加文档: ${attachedDocs.map((a) => a.title || a.path || a.doc_id).join(', ')}]`)
@@ -522,6 +529,9 @@ export function ChatHomeView() {
                 },
               ],
             }))
+          } else if (ev.type === 'team_state' && ev.team_run) {
+            flushStreamBuffers()
+            setLiveTeamRun(ev.team_run)
           } else if (ev.type === 'delta' && ev.content) {
             pendingDelta += ev.content
             scheduleFlush()
@@ -910,17 +920,23 @@ export function ChatHomeView() {
           type="button"
           onClick={() => setModeDropdownOpen(!modeDropdownOpen)}
           className={`flex items-center gap-1.5 transition hover:text-[var(--text-primary)] ${
-            mode === 'create' ? 'font-medium text-[var(--accent)]' : ''
+            mode === 'create' || mode === 'team' ? 'font-medium text-[var(--accent)]' : ''
           }`}
         >
-          {mode === 'create' ? <Wand2 className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
+          {mode === 'create' ? (
+            <Wand2 className="h-3.5 w-3.5" />
+          ) : mode === 'team' ? (
+            <Network className="h-3.5 w-3.5" />
+          ) : (
+            <Sparkles className="h-3.5 w-3.5" />
+          )}
           <span>{MODE_LABELS[mode]}</span>
           <ChevronDown className="h-3 w-3 opacity-60" />
         </button>
 
         {modeDropdownOpen && (
-          <div className="absolute bottom-7 left-0 z-30 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
-            {(['standard', 'retrieval', 'create'] as ChatMode[]).map((m) => (
+          <div className="absolute bottom-7 left-0 z-30 w-72 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]">
+            {(['standard', 'retrieval', 'team', 'create'] as ChatMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
@@ -944,6 +960,11 @@ export function ChatHomeView() {
       {mode === 'create' && (
         <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
           对话直出插件 & Skill
+        </span>
+      )}
+      {mode === 'team' && (
+        <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+          规划 · 隔离并行 · 结论汇总
         </span>
       )}
     </div>
@@ -1014,7 +1035,9 @@ export function ChatHomeView() {
           placeholder={
             mode === 'create'
               ? '描述要创造的模块或自动化 Skill...'
-              : '描述任务，支持 / Skill 或 @ 资料...'
+              : mode === 'team'
+                ? '描述复杂任务（多资料综合、方案分工起草、深度调研），主控将拆解并并行委派子 Agent...'
+                : '描述任务，支持 / Skill 或 @ 资料...'
           }
           className={`max-h-[220px] w-full resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)] ${
             isEmpty ? 'min-h-[72px]' : 'min-h-[48px]'
@@ -1497,6 +1520,24 @@ export function ChatHomeView() {
                   </div>
                 )}
 
+                {streaming && liveTeamRun && liveTeamRun.tasks.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setObsTab('team')}
+                    className="flex w-full max-w-[92%] items-center justify-between gap-3 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/50 px-4 py-2.5 text-left text-[12px] transition hover:border-[var(--accent)]/70"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Network className="h-4 w-4 shrink-0 animate-pulse text-[var(--accent)]" />
+                      <span className="truncate font-medium text-[var(--text-primary)]">
+                        多 Agent 协作：{liveTeamRun.goal || '子任务并行执行中'}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-[11px] font-medium text-[var(--accent)] tabular-nums">
+                      {liveTeamRun.tasks.filter((t) => t.status === 'done').length}/{liveTeamRun.tasks.length} 完成 · 查看流程图
+                    </span>
+                  </button>
+                )}
+
                 {activeTools.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {activeTools.map((t, i) => (
@@ -1672,6 +1713,7 @@ export function ChatHomeView() {
                 items={telemetryItems}
                 summary={telemetrySummary}
                 streaming={streaming}
+                liveTeamRun={liveTeamRun}
                 onClose={() => setObsTab(null)}
                 onToggleDock={() => setObsDock('right')}
               />
@@ -1680,13 +1722,15 @@ export function ChatHomeView() {
         )}
 
         {/* Bottom telemetry bar: hover = quick peek, click = open insight panel at that view */}
-        {(!isEmpty || telemetryItems.length > 0) && (
+        {(!isEmpty || telemetryItems.length > 0 || mode === 'team' || Boolean(liveTeamRun)) && (
           <AgentTelemetryBar
             items={telemetryItems}
             summary={telemetrySummary}
             streaming={streaming}
             liveStatus={liveStatus}
             modelLabel={modelLabel}
+            mode={mode}
+            liveTeamRun={liveTeamRun}
             openTab={obsTab}
             onOpen={(tab) => setObsTab(obsTab === tab ? null : tab)}
           />
@@ -1703,6 +1747,7 @@ export function ChatHomeView() {
             items={telemetryItems}
             summary={telemetrySummary}
             streaming={streaming}
+            liveTeamRun={liveTeamRun}
             onClose={() => setObsTab(null)}
             onToggleDock={() => setObsDock('bottom')}
           />

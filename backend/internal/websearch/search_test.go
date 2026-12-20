@@ -92,3 +92,55 @@ func TestSearchFallbackWithMockServers(t *testing.T) {
 		t.Fatalf("ddg-lite parse failed: res=%+v err=%v", res2, err)
 	}
 }
+
+func TestChineseRoutingAndSoParserAndBingRelaxGuard(t *testing.T) {
+	// Chinese auto queries must route to so.com first.
+	order := SelectEngineOrder(SearchConfig{Engine: "auto"}, "极创云计算")
+	if order[0] != "so" {
+		t.Fatalf("expected so first for Chinese query, got %v", order)
+	}
+
+	// Single-char Bing relaxation must be detected.
+	bingRelaxed := []SearchResult{
+		{Title: "极（汉语文字）_百度百科", URL: "https://baike.baidu.com/item/1", Snippet: "极字释义", Engine: "bing"},
+		{Title: "極 jí - 汉典", URL: "https://www.zdic.net/hans/1", Snippet: "字典", Engine: "bing"},
+	}
+	if !isChineseRelaxedMismatch("极创云计算", bingRelaxed) {
+		t.Fatalf("expected isChineseRelaxedMismatch=true for single-char Bing dictionary hits")
+	}
+
+	origSo, origBing := SoURL, BingURL
+	defer func() {
+		SoURL, BingURL = origSo, origBing
+	}()
+
+	soSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<ul class="result">
+			<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=abc" data-mdurl="https://www.yuntue.com/info/jichuangyun"><em>极创云</em> - 云服务器网</a></h3>
+			<p class="res-desc"><span data-result-summary><em>极创云计算</em>为深圳市天启创值贸易有限公司的云服务品牌</span></p></li>
+		</ul>`))
+	}))
+	defer soSrv.Close()
+
+	bingBadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<li class="b_algo"><h2><a href="https://baike.baidu.com/item/1">极（汉语文字）_百度百科</a></h2><div class="b_caption"><p>极字的意思</p></div></li>`))
+	}))
+	defer bingBadSrv.Close()
+
+	SoURL = soSrv.URL
+	BingURL = bingBadSrv.URL
+
+	res, err := Search(context.Background(), SearchConfig{Enabled: true, Engine: "auto"}, "极创云计算", 5)
+	if err != nil {
+		t.Fatalf("so Search failed: %v", err)
+	}
+	if res.EngineUsed != "so" || len(res.Results) != 1 || res.Results[0].URL != "https://www.yuntue.com/info/jichuangyun" {
+		t.Fatalf("unexpected so.com parsed result: %+v", res)
+	}
+
+	// Forced bing mode still returns results with a helpful warning note instead of silently failing.
+	resBing, err := Search(context.Background(), SearchConfig{Enabled: true, Engine: "bing"}, "极创云计算", 5)
+	if err != nil || resBing.EngineUsed != "bing" || resBing.FallbackNote == "" {
+		t.Fatalf("expected forced bing warning note, got res=%+v err=%v", resBing, err)
+	}
+}

@@ -539,6 +539,35 @@ export interface SourceRef {
   heading?: string
 }
 
+export interface TeamTaskRun {
+  id: string
+  role: string
+  title: string
+  goal: string
+  context_mode?: 'clean' | 'fork' | string
+  depends_on?: string[]
+  wave?: number
+  status: 'pending' | 'running' | 'done' | 'error' | string
+  current_tool?: string
+  tools?: string[]
+  summary?: string
+  error?: string
+  duration_ms?: number
+  prompt_tokens?: number
+  completion_tokens?: number
+  cached_tokens?: number
+  total_tokens?: number
+}
+
+export interface TeamRunState {
+  goal?: string
+  stage: 'planning' | 'running' | 'synthesizing' | 'done' | 'error' | string
+  tasks: TeamTaskRun[]
+  waves?: number
+  duration_ms?: number
+  total_tokens?: number
+}
+
 export interface ChatTelemetry {
   id: number
   session_id: string
@@ -559,6 +588,7 @@ export interface ChatTelemetry {
   breakdown: ContextBreakdown
   trace: TraceStep[]
   sources?: SourceRef[]
+  team_run?: TeamRunState
   error_message?: string
   created_at: string
 }
@@ -586,6 +616,7 @@ export interface StreamChatEvent {
   artifact_kind?: 'plugin' | 'skill'
   artifact_id?: string
   artifact_name?: string
+  team_run?: TeamRunState
   telemetry?: ChatTelemetry
   session_summary?: SessionTelemetrySummary
 }

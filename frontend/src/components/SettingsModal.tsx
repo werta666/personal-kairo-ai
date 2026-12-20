@@ -30,8 +30,9 @@ import { ReasoningSlider } from './ReasoningSlider'
 type SettingsTab = 'providers' | 'search' | 'system' | 'general' | 'harness'
 
 const SEARCH_ENGINES = [
-  { id: 'auto', name: '智能自动', badge: '免 Key', desc: '按意图路由并在失败时自动降级到其他引擎' },
-  { id: 'bing', name: 'Bing', badge: '免 Key', desc: '通用网页搜索，中文结果较全' },
+  { id: 'auto', name: '智能自动', badge: '免 Key', desc: '中文优先 360 搜索，自动跳过单字拆分结果并故障回退' },
+  { id: 'so', name: '360 搜索', badge: '免 Key · 中文推荐', desc: '国内直连秒开，准确匹配中文品牌/长尾词' },
+  { id: 'bing', name: 'Bing', badge: '免 Key', desc: '通用网页搜索（生僻中文词易被 cn.bing.com 拆分）' },
   { id: 'ddg-lite', name: 'DuckDuckGo Lite', badge: '免 Key', desc: '轻量无追踪网页搜索' },
   { id: 'anysearch', name: 'AnySearch', badge: '免 Key', desc: '免密钥聚合 JSON 搜索接口' },
   { id: 'searxng', name: 'SearXNG', badge: '免 Key', desc: '支持自定义实例，默认轮询 6 个公共节点' },
