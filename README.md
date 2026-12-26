@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="build/appicon.png" alt="Kairo Logo" width="84" />
-
 # Kairo
 
 **Local-First 个人 AI Agent 桌面工作台**
